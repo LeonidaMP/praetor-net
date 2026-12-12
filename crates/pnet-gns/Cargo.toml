@@ -1,0 +1,31 @@
+[package]
+name = "pnet-gns"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PRAETOR NET/1 as a drop-in GameNetworkingSockets: the GNS flat API and C++ interfaces over pnet's encrypted UDP"
+
+[lib]
+# The file a GNS host loads: libGameNetworkingSockets.so / GameNetworkingSockets.dll.
+name = "GameNetworkingSockets"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pnet-core = { path = "../pnet-core" }
+mio = { version = "1", features = ["os-poll", "net", "os-ext"] }
+socket2.workspace = true
+getrandom.workspace = true
+crossbeam-channel.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[[bin]]
+name = "pnet-gns-tool"
+path = "src/bin/pnet-gns-tool.rs"
+
+[dev-dependencies]

@@ -201,6 +201,61 @@ impl TxKey {
         self.seq = self.seq.wrapping_add(1);
         Ok(&self.buf)
     }
+
+    /// Take the next record's header (epoch and sequence) and the key to seal it with, without
+    /// encrypting yet: the caller can encrypt after releasing whatever lock guards this key, so
+    /// other threads do not wait for the AEAD. Records are numbered in the order reserved.
+    pub fn reserve(&mut self, ty: u8, conn: u32, ack: u32, ack_bits: u32) -> Result<Reserved> {
+        if self.seq >= self.rekey_after {
+            self.rotate()?;
+        }
+        let header = Header {
+            ty,
+            conn,
+            epoch: self.epoch,
+            seq: self.seq,
+            ack,
+            ack_bits,
+        }
+        .encode();
+        let nonce = nonce(self.dir, self.epoch, self.seq);
+        self.seq = self.seq.wrapping_add(1);
+        Ok(Reserved {
+            header,
+            nonce,
+            cipher: self.cipher.clone(),
+        })
+    }
+}
+
+/// One record's header and key, reserved by [`TxKey::reserve`] and sealed later.
+pub struct Reserved {
+    header: [u8; HDR],
+    nonce: [u8; 12],
+    cipher: ChaCha20Poly1305,
+}
+
+impl Reserved {
+    /// Encrypt `plain` (at most [`MAX_PLAIN`] bytes) into `out`: the whole datagram.
+    pub fn seal_into(&self, plain: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if plain.len() > MAX_PLAIN {
+            bail!("payload {} exceeds {} bytes", plain.len(), MAX_PLAIN);
+        }
+        out.clear();
+        out.reserve(HDR + plain.len() + TAG);
+        out.extend_from_slice(&self.header);
+        out.extend_from_slice(plain);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&self.nonce),
+                &self.header,
+                &mut out[HDR..],
+            )
+            .map_err(|_| anyhow::anyhow!("AEAD seal failed"))?;
+        out.extend_from_slice(&tag);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -377,6 +432,32 @@ fn nonce(dir: u32, epoch: u32, seq: u32) -> [u8; 12] {
     out[4..8].copy_from_slice(&epoch.to_le_bytes());
     out[8..].copy_from_slice(&seq.to_le_bytes());
     out
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_records_match_seal_and_open() {
+        let key = [7u8; 32];
+        // the same key schedule twice: one seals in place, one reserves and seals later
+        let mut a = TxKey::with_rekey_after(&key, DIR_S2C, 3);
+        let mut b = TxKey::with_rekey_after(&key, DIR_S2C, 3);
+        let mut rx = RxKey::new(&key, DIR_S2C);
+        let mut out = Vec::new();
+        for i in 0..10u32 {
+            let plain = vec![i as u8; 50 + i as usize];
+            let sealed = a.seal(TYPE_DATA, 42, 0, 0, &plain).unwrap().to_vec();
+            let r = b.reserve(TYPE_DATA, 42, 0, 0).unwrap();
+            r.seal_into(&plain, &mut out).unwrap();
+            assert_eq!(sealed, out, "record {i} differs (rekey every 3)");
+            let mut buf = out.clone();
+            let (h, len) = rx.open(&mut buf).expect("opens");
+            assert_eq!(h.conn, 42);
+            assert_eq!(&buf[HDR..HDR + len], &plain[..]);
+        }
+    }
 }
 
 #[cfg(test)]
