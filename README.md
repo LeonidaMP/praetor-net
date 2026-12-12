@@ -263,7 +263,7 @@ required game engine, launcher or account system.
 | Delta snapshots | Optional per-session delta with absolute echo, keyframe every 40 frames, NACK recovery, optional RLE compression |
 | Migration | Authenticated path challenge before a source-address switch; client `rebind()` |
 | Operations | Prometheus `/metrics`, tracing spans, TCP shard handoff, rendezvous registry |
-| Reliable channel | Ordered delivery, cumulative ack, 250 ms RTO, 24 attempts, 900-byte bodies |
+| Reliable channel | Ordered delivery, cumulative and selective acks, 250 ms RTO, 900-byte bodies, queue classes with caps and deadlines |
 | Compact mode | 29-byte input, 26 + 11n snapshot, centimetre deltas, centidegree yaw |
 | Game mode | Bincode `ClientMessage` / `ServerMessage`, players, vehicles, NPCs, chat, voice, events |
 | Fragmentation | Up to 64 fragments per message, 2 s reassembly window, best-effort |
@@ -315,9 +315,10 @@ flowchart TB
 
 | Crate | Responsibility |
 | --- | --- |
-| `pnet-core` | Handshake, records, sessions, world, compact/game schemas, server, client |
-| `pnet-server` | Server binary and CLI |
-| `pnet-load` | Real encrypted client swarm and sync verifier |
+| `pnet-core` | Handshake, records, sessions, world, compact/game schemas, server, client, interest management, cells and shard runtime |
+| `pnet-server` | Server binary and CLI (shard mode, rendezvous with the cell planner) |
+| `pnet-load` | Real encrypted client swarm and sync verifier (crowds, movers, multi-shard transfers) |
+| `pnet-gns` | pnet as a drop-in GameNetworkingSockets (`libGameNetworkingSockets.so` / `.dll`) |
 | `vendor/praetor-rs` | Vendored hybrid post-quantum primitives used by `pnet-core` |
 
 The vendored Praetor crate is kept intact rather than trimmed to the two modules
@@ -335,8 +336,12 @@ src/handoff_transport.rs TCP import/commit/export control plane
 src/proto.rs         compact input/snapshot, reliable frames, fragmentation
 src/proto8.rs        mapping between the internal world and game protocol v8
 src/game_protocol.rs generic game wire schema (players, vehicles, NPCs, events)
-src/world.rs         authoritative world, spatial grid, snapshot frame
-src/session.rs       per-session keys, reliable transmit/receive
+src/world.rs         authoritative world, spatial grid, ghosts, snapshot frame
+src/session.rs       per-session keys, reliable classes, window, selective acks
+src/interest.rs      membership, priority accumulators, LOD tiers, baselines
+src/view.rs          client view rebuild, extrapolation, correction smoothing
+src/cells.rs         dynamic cell map and its planner
+src/shard.rs         border handoff, ghosts, exactly-once edge events, audit
 src/server.rs        packet loop, handshake pool, world, snapshot senders
 src/client.rs        non-blocking client state machine
 ```
@@ -431,11 +436,16 @@ engine, title or game-rules server. See [Game protocol](#game-protocol) and
 
 The reliable channel is deliberately small:
 
-- message id, cumulative ack and application kind
+- message id, cumulative ack and application kind; selective acks for frames
+  held beyond a gap
 - ordered delivery, duplicate suppression
-- retransmit every 250 ms, up to 24 attempts
-- body limit 900 bytes
-- only Welcome, control events and chat use it
+- retransmit every 250 ms; after 24 attempts once a second; a frame
+  unacknowledged for 15 s closes the session
+- body limit 900 bytes, at most 256 frames in flight
+- queue classes: essential (never dropped), gameplay (3 s deadline) and
+  cosmetic (0.5 s); a waiting message gets its id only when it enters the
+  window, so dropping one never stalls the receiver
+- only Welcome, Transfer, Claim, control events and chat use it
 
 A late snapshot is never retransmitted. A new snapshot replaces it.
 
@@ -817,6 +827,15 @@ decrypts about 82k inputs/s, then runs the world and reliable channel.
   the game UDP port. A game adapter still places the committed entity in its
   world.
 
+For a seamless region, run the shards in shard mode (`--shard-id`) against a
+rendezvous started with `--cells`: the registry plans a dynamic cell map from
+the shards' populations, shards hand players off at cell borders in two
+phases (the client is told to move and claims its player on the new shard),
+ghost their border players to neighbours, and apply cross-border events
+exactly once; viewers get prioritized snapshots. [docs/SCALE.md](docs/SCALE.md)
+describes the layers, the wire additions, the commands and the measurements,
+and `scripts/shard-scale-test.sh` runs the whole thing.
+
 A 1 Gbit link can carry the compact 8,192 profile with little headroom. A
 10 Gbit link or multiple shards leaves room for bursts, retransmits and growth.
 
@@ -925,7 +944,8 @@ The suite covers:
 - rendezvous lookup by health, capacity and lowest load
 - property tests over the decoders and the record layer
 - `cargo-fuzz` targets for init, record, snapshot, input/fragment and token
-  parsers
+  parsers, and for the scale-out frames (prioritized snapshots, selective
+  acks, transfer orders)
 
 The integration tests start a real server on an ephemeral port and use the real
 `Client` state machine. They do not mock the transport.

@@ -113,8 +113,14 @@ holder is its named subject. Use short lifetimes on a public shard.
 ## Reliable channel
 
 Welcome is reliable. The frame carries a message id, the sender's cumulative
-ack and the application kind. Retransmission is 250 ms, up to 24 attempts. The
-receiver delivers in order, drops duplicates and answers with a cumulative ack.
+ack and the application kind. Retransmission is 250 ms; after 24 attempts a
+frame is retried once a second, and one unacknowledged for 15 s closes the
+session (dropping it would stall the in-order receiver for good). The
+receiver delivers in order, drops duplicates and answers with a cumulative
+ack, plus a selective ack (`KIND_REL_SACK`) when it holds frames beyond a gap.
+At most 256 frames are in flight; waiting messages are queued by class
+(essential, gameplay, cosmetic) with caps and deadlines and get their id only
+when they enter the window, so a dropped waiting message never leaves a hole.
 This is deliberately small: snapshots stay unreliable and are never retransmitted.
 
 ## Per-session congestion control and pacing
@@ -208,14 +214,19 @@ end to end.
 * On Linux, `SO_REUSEPORT` can spread several sockets over one port, but the
   session table then has to be partitioned by a consistent hash; this build does
   not implement that.
-* The world is per shard. For a seamless city, shard by geographic zone and hand
-  off entities at the border, or run the world on a separate process.
+* The world is per shard. For a seamless city, run shards as cells of one
+  region: the rendezvous plans a dynamic cell map (split, merge, rebalance,
+  failover), each shard hands players off at the border in two phases, ghosts
+  its border players to its neighbours, and applies cross-border events
+  exactly once. Viewers get prioritized snapshots (interest management, LOD
+  tiers, bounded staleness, protected baselines). See [SCALE.md](SCALE.md).
 
 ## Boundaries
 
 * One-use join tokens and an issuer service. Tokens are bearer credentials.
-* Game-world placement of a handed-off entity. The transport commits the signed
-  entity between processes; a game adapter still spawns it in its world.
+* Game-world placement of a handed-off entity in a game backend. Shard mode
+  places it in the built-in compact world (the client claims it on the new
+  shard); a protocol-8 game backend still has to adopt transfers.
 * Full NAT traversal. Path validation covers rebinding, not hole punching
   through a symmetric NAT.
 * An independent audit. The construction is documented and tested, not audited.

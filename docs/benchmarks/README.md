@@ -1,7 +1,10 @@
 # Benchmark reports
 
 These are the reports from the 8,192-client compact runs and the 2,000-client
-real-WAN game run.
+real-WAN game run. [open77-vps-2026-12-12.md](open77-vps-2026-12-12.md) measures
+`pnet-gns` (pnet as a drop-in GameNetworkingSockets) against Valve's GNS in an
+unmodified Open77 deployment, and [../SCALE.md](../SCALE.md#measured) has the
+multi-shard test (cells, handoff, ghosts, exactly-once edge events).
 
 | File | Source |
 | --- | --- |

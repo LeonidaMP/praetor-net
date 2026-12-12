@@ -315,10 +315,15 @@ body           # at most 900 bytes
 
 The receiver buffers out-of-order ids, delivers in order, drops duplicates and
 answers with type 0x12 `kind 11, ack u32`. The sender removes every id at or
-below the ack. Retry is 250 ms, at most 24 attempts. A body is at most 900
-bytes, so game-protocol Welcome truncates its peer roster to fit one frame; the
-snapshots carry the full names. Only Welcome and control events use this
-channel.
+below the ack. When the receiver holds frames beyond a gap it also sends a
+selective ack in its own type 0x12 record, `kind 20, next_expected u32,
+bits u64` (bit i = frame next_expected + 1 + i held); the sender stops
+resending those. A peer that predates it ignores the unknown body. Retry is
+250 ms; after 24 attempts once a second; a frame unacknowledged for 15 s closes
+the session. At most 256 frames are in flight. A body is at most 900 bytes, so
+game-protocol Welcome truncates its peer roster to fit one frame; the
+snapshots carry the full names. Welcome, Transfer, Claim and control events
+use this channel.
 
 ## 5. Path validation
 
@@ -354,7 +359,26 @@ its own shard id, the lifetime and the entity fields before staging the entity.
 Authority moves only when the target commits; an aborted handoff leaves the
 source authoritative. The ticket is at most 4 KiB and lives at most 300 seconds.
 
-## 7. Limits
+## 7. Scale-out messages
+
+[SCALE.md](SCALE.md#wire-additions) has the details; in short:
+
+* Input flags bit 29 (`FLAG_PRIORITY_CAPABLE`): the client applies
+  prioritized snapshots.
+* Kind 19, prioritized snapshot: `tick u32, server_ms u64, base_tick u32,
+  flags u8, self_pos f32×3`, renamed `u8 × (u16, u16)`, removed `u8 × u16`,
+  updates `u8 ×` (`u16 id | 0x8000 velocity`, `i16×3 rel`, `u16 yaw`,
+  `u8 flags`, optional `i16×3 cm/s`). A keyframe lists every member; a delta
+  names its acknowledged base.
+* Kind 21, Transfer (reliable, server to client): `player_id u64,
+  secret [32], key_sha256 [32], addr_len u8, addr`.
+* Kind 22, Claim (reliable): client to server `player_id u64, secret [32]`;
+  the answer is one status byte (0 claimed, 1 unknown or expired, 2 bad
+  secret).
+* Ghosts between shards (UDP): `"PNGH", len u16, bincode payload, Ed25519
+  signature [64]`.
+
+## 8. Limits
 
 * Key epoch: 2^24 records by default, 2^32 hard ceiling. A sender rekeys before
   either counter wraps.
@@ -364,4 +388,6 @@ source authoritative. The ticket is at most 4 KiB and lives at most 300 seconds.
 * game-protocol snapshot: up to 64 fragments, 64 KiB reassembly cap.
 * Names: 1..32 UTF-8 bytes, control characters removed.
 * Handoff ticket: 4 KiB and 300 s.
+* Prioritized snapshot: 30 + 3 + 17 × 64 = 1,121 bytes for a full keyframe of
+  64 moving members; larger ones fragment.
 * Cookie: 16 bytes, 10 s slot, current and previous slot accepted.

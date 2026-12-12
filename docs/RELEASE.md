@@ -112,9 +112,10 @@ subscriber.
 
 ## 9. Fuzzing and property tests — implemented; audit open
 
-`fuzz/` is a standalone `cargo-fuzz` workspace with five targets: init parsing,
+`fuzz/` is a standalone `cargo-fuzz` workspace with six targets: init parsing,
 record decryption, snapshots (compact, delta and compression), input with
-fragments, and join tokens. `crates/pnet-core/tests/properties.rs` runs deterministic
+fragments, join tokens, and the scale-out frames (prioritized snapshots,
+selective acks and transfer orders). `crates/pnet-core/tests/properties.rs` runs deterministic
 encode/decode, tamper, rekey-boundary and arbitrary-byte tests. A nightly GitHub
 workflow runs each target for 60 seconds. CI runs the workspace tests in release
 mode.
