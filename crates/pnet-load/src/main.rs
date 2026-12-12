@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use pnet_core::client::{Client, Protocol};
+use pnet_core::client::{Client, ClientEvent, Protocol};
 use pnet_core::proto::Input;
+use pnet_core::view::{Hist, ViewStats};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -68,6 +69,226 @@ struct Cli {
     report: Option<PathBuf>,
     #[arg(long)]
     quiet: bool,
+    /// Ask for prioritized snapshots (interest management, LOD tiers,
+    /// client-side extrapolation and smoothing). The report then includes
+    /// correction, snap and state-age figures.
+    #[arg(long)]
+    priority: bool,
+    /// Multi-shard: rendezvous HOST:PORT. Every bot joins the shard that owns
+    /// its spawn point and follows transfers when it crosses a border.
+    #[arg(long)]
+    directory: Option<String>,
+    #[arg(long, default_value = "Official")]
+    region: String,
+    /// A crowd: COUNT,X,Z,RADIUS (repeatable). These bots wander in the disc.
+    #[arg(long = "hotspot", value_name = "COUNT,X,Z,RADIUS")]
+    hotspots: Vec<String>,
+    /// Fast movers: COUNT,SPEED. Bots on long circles around the centre at
+    /// SPEED m/s, crossing cell borders.
+    #[arg(long, value_name = "COUNT,SPEED")]
+    movers: Option<String>,
+    /// Spread the remaining bots evenly over a square of this half-size (m)
+    /// instead of the classic grid.
+    #[arg(long)]
+    spread: Option<f32>,
+}
+
+/// How one bot moves. `at` gives (x, z, yaw) at time `t` seconds.
+#[derive(Clone, Copy, Debug)]
+enum Motion {
+    Classic {
+        center: [f32; 2],
+        phase: f32,
+    },
+    Wander {
+        cx: f32,
+        cz: f32,
+        radius: f32,
+        phase: f32,
+    },
+    Circle {
+        radius: f32,
+        speed: f32,
+        phase: f32,
+    },
+    Spread {
+        cx: f32,
+        cz: f32,
+        phase: f32,
+    },
+}
+
+impl Motion {
+    fn at(&self, t: f32) -> (f32, f32, f32) {
+        match *self {
+            Motion::Classic { center, phase } => {
+                let angle = phase + t * 0.15;
+                (
+                    center[0] + angle.cos() * 6.0,
+                    center[1] + angle.sin() * 6.0,
+                    angle,
+                )
+            }
+            Motion::Wander {
+                cx,
+                cz,
+                radius,
+                phase,
+            } => {
+                // A walker (about 1.4 m/s) tracing a Lissajous path in the disc.
+                let r = radius.max(5.0) * 0.85;
+                let w = 1.4 / r;
+                let a = phase + t * w;
+                let b = phase * 1.7 + t * w * 0.73;
+                (cx + r * a.sin(), cz + r * b.sin(), a)
+            }
+            Motion::Circle {
+                radius,
+                speed,
+                phase,
+            } => {
+                let angle = phase + t * speed / radius.max(1.0);
+                (
+                    radius * angle.cos(),
+                    radius * angle.sin(),
+                    angle + std::f32::consts::FRAC_PI_2,
+                )
+            }
+            Motion::Spread { cx, cz, phase } => {
+                let angle = phase + t * 0.12;
+                (cx + angle.cos() * 8.0, cz + angle.sin() * 8.0, angle)
+            }
+        }
+    }
+}
+
+fn parse_list(text: &str, parts: usize, what: &str) -> Result<Vec<f32>> {
+    let values: Vec<f32> = text
+        .split(',')
+        .map(|part| part.trim().parse::<f32>())
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("bad {what} '{text}'"))?;
+    if values.len() != parts {
+        bail!("{what} needs {parts} comma-separated numbers, got '{text}'");
+    }
+    Ok(values)
+}
+
+/// Every bot's motion, by global index: hotspots first, then movers, then
+/// the rest (classic grid or even spread).
+fn plan_motions(cli: &Cli) -> Result<Vec<Motion>> {
+    let mut motions = Vec::with_capacity(cli.clients);
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % 1_000_000) as f32 / 1_000_000.0
+    };
+    for spot in &cli.hotspots {
+        let v = parse_list(spot, 4, "--hotspot")?;
+        for _ in 0..(v[0] as usize) {
+            if motions.len() >= cli.clients {
+                break;
+            }
+            // Uniform in the disc, then wander around that point.
+            let angle = next() * std::f32::consts::TAU;
+            let dist = next().sqrt() * v[3] * 0.6;
+            motions.push(Motion::Wander {
+                cx: v[1] + angle.cos() * dist,
+                cz: v[2] + angle.sin() * dist,
+                radius: v[3] * 0.4,
+                phase: next() * std::f32::consts::TAU,
+            });
+        }
+    }
+    if let Some(movers) = &cli.movers {
+        let v = parse_list(movers, 2, "--movers")?;
+        for _ in 0..(v[0] as usize) {
+            if motions.len() >= cli.clients {
+                break;
+            }
+            motions.push(Motion::Circle {
+                radius: 250.0 + next() * 550.0,
+                speed: v[1] * (0.7 + next() * 0.6),
+                phase: next() * std::f32::consts::TAU,
+            });
+        }
+    }
+    let rest = cli.clients.saturating_sub(motions.len());
+    let side = (rest as f32).sqrt().ceil().max(1.0) as usize;
+    for i in 0..rest {
+        let global = motions.len();
+        motions.push(match cli.spread {
+            Some(half) => {
+                let (col, row) = ((i % side) as f32, (i / side) as f32);
+                let step = 2.0 * half / side as f32;
+                Motion::Spread {
+                    cx: -half + (col + 0.5) * step,
+                    cz: -half + (row + 0.5) * step,
+                    phase: next() * std::f32::consts::TAU,
+                }
+            }
+            None => {
+                let col = (global % 100) as f32;
+                let row = (global / 100) as f32;
+                Motion::Classic {
+                    center: [(col - 50.0) * 20.0, (row - 40.0) * 20.0],
+                    phase: global as f32 * 0.37,
+                }
+            }
+        });
+    }
+    Ok(motions)
+}
+
+/// Shard directory for multi-shard runs: who owns which point.
+struct Directory {
+    grid: pnet_core::cells::OwnerGrid,
+    shards: std::collections::HashMap<u32, SocketAddr>,
+    fallback: SocketAddr,
+}
+
+impl Directory {
+    fn fetch(addr: &str, region: &str) -> Result<Directory> {
+        let registry: SocketAddr = addr
+            .parse()
+            .with_context(|| format!("bad --directory {addr}"))?;
+        let (status, body) =
+            pnet_core::shard::http(registry, "GET", &format!("/v1/cells?region={region}"), "")
+                .with_context(|| format!("rendezvous {registry}"))?;
+        if status != 200 {
+            bail!("rendezvous answered {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            map: pnet_core::cells::CellMap,
+            shards: Vec<pnet_core::shard::PeerInfo>,
+        }
+        let reply: Reply = serde_json::from_str(&body).context("rendezvous cells reply")?;
+        let mut shards = std::collections::HashMap::new();
+        for shard in &reply.shards {
+            if let Ok(game) = shard.game.parse::<SocketAddr>() {
+                shards.insert(shard.id, game);
+            }
+        }
+        let fallback = *shards
+            .values()
+            .next()
+            .context("the rendezvous lists no shard")?;
+        Ok(Directory {
+            grid: reply.map.grid(),
+            shards,
+            fallback,
+        })
+    }
+
+    fn server_for(&self, x: f32, z: f32) -> SocketAddr {
+        self.shards
+            .get(&self.grid.owner_at(x, z))
+            .copied()
+            .unwrap_or(self.fallback)
+    }
 }
 
 #[derive(Default)]
@@ -78,13 +299,27 @@ struct Live {
     peers: AtomicU64,
     snapshots: AtomicU64,
     inputs: AtomicU64,
+    transfers: AtomicU64,
+}
+
+/// A transfer in progress: the new session, then the claim.
+struct NextHop {
+    client: Client,
+    transfer: pnet_core::shard::Transfer,
+    claimed: bool,
+    since_ms: u64,
 }
 
 struct Bot {
     client: Client,
+    next: Option<NextHop>,
     seq: u32,
-    center: [f32; 2],
-    phase: f32,
+    motion: Motion,
+    transfers: u32,
+    transfer_failures: u32,
+    /// Snapshots and inputs of the sessions this bot left behind.
+    snapshots_before: u64,
+    inputs_before: u64,
     next_send_ms: u64,
     ever_synced: bool,
     ever_peer: bool,
@@ -137,6 +372,62 @@ struct LoadReport {
     sim_jitter_ms: u32,
     wan_dropped: u64,
     wan_delayed: u64,
+    /// Prioritized snapshots: what the players would see.
+    priority: bool,
+    view: Option<ViewSummary>,
+    /// Multi-shard: border transfers the bots completed and their time from
+    /// the server's Transfer to the new shard's claim answer.
+    transfers: u64,
+    transfer_failures: u64,
+    transfer_ms_p50: u64,
+    transfer_ms_p95: u64,
+    transfer_ms_max: u64,
+    bots_per_shard: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Serialize, Default)]
+struct ViewSummary {
+    frames: u64,
+    keyframes: u64,
+    base_missing: u64,
+    members_avg: f64,
+    correction_cm_p50: u64,
+    correction_cm_p95: u64,
+    correction_cm_p99: u64,
+    correction_cm_max: u64,
+    snaps: u64,
+    handoff_renames: u64,
+    handoff_correction_cm_p95: u64,
+    handoff_correction_cm_max: u64,
+    handoff_snaps: u64,
+    state_age_ms_p50: u64,
+    state_age_ms_p95: u64,
+    state_age_ms_p99: u64,
+    state_age_ms_max: u64,
+}
+
+impl ViewSummary {
+    fn from(stats: &ViewStats) -> Self {
+        Self {
+            frames: stats.frames,
+            keyframes: stats.keyframes,
+            base_missing: stats.base_missing,
+            members_avg: stats.members_sum as f64 / stats.frames.max(1) as f64,
+            correction_cm_p50: stats.correction_cm.quantile(0.5),
+            correction_cm_p95: stats.correction_cm.quantile(0.95),
+            correction_cm_p99: stats.correction_cm.quantile(0.99),
+            correction_cm_max: stats.correction_cm.max,
+            snaps: stats.snaps,
+            handoff_renames: stats.renames,
+            handoff_correction_cm_p95: stats.handoff_correction_cm.quantile(0.95),
+            handoff_correction_cm_max: stats.handoff_correction_cm.max,
+            handoff_snaps: stats.handoff_snaps,
+            state_age_ms_p50: stats.state_age_ms.quantile(0.5),
+            state_age_ms_p95: stats.state_age_ms.quantile(0.95),
+            state_age_ms_p99: stats.state_age_ms.quantile(0.99),
+            state_age_ms_max: stats.state_age_ms.max,
+        }
+    }
 }
 
 /// Packet loss and jitter presets. A soak run must name the profile it used,
@@ -190,6 +481,11 @@ fn main() -> Result<()> {
         .server
         .parse()
         .with_context(|| format!("bad --server {}", cli.server))?;
+    let motions = Arc::new(plan_motions(&cli)?);
+    let directory = match &cli.directory {
+        Some(addr) => Some(Arc::new(Directory::fetch(addr, &cli.region)?)),
+        None => None,
+    };
     let threads = cli.threads.clamp(1, 64).min(cli.clients.max(1));
     let base = cli.clients / threads;
     let rem = cli.clients % threads;
@@ -209,6 +505,9 @@ fn main() -> Result<()> {
         jitter_ms,
         join_token: cli.join_token.clone(),
         quiet: cli.quiet,
+        priority: cli.priority,
+        motions,
+        directory,
     });
 
     for index in 0..threads {
@@ -237,6 +536,10 @@ fn main() -> Result<()> {
                 "profile": cli.profile,
                 "loss_pct": loss_pct,
                 "jitter_ms": jitter_ms,
+                "priority": cli.priority,
+                "directory": cli.directory,
+                "hotspots": cli.hotspots,
+                "movers": cli.movers,
             })
         );
     }
@@ -254,6 +557,7 @@ fn main() -> Result<()> {
                     "peers": live.peers.load(Ordering::Relaxed),
                     "snapshots": live.snapshots.load(Ordering::Relaxed),
                     "inputs": live.inputs.load(Ordering::Relaxed),
+                    "transfers": live.transfers.load(Ordering::Relaxed),
                 })
             );
         }
@@ -277,6 +581,8 @@ fn main() -> Result<()> {
     let mut rtts = Vec::new();
     let mut handshakes = Vec::new();
     let mut per_client_snapshots = Vec::new();
+    let mut view = ViewStats::default();
+    let mut transfer_ms = Hist::default();
     for worker in workers {
         let result = worker.join().expect("load thread panicked");
         report.clients_created += result.created;
@@ -292,7 +598,21 @@ fn main() -> Result<()> {
         rtts.extend(result.rtts);
         handshakes.extend(result.handshakes);
         per_client_snapshots.extend(result.snapshots_per_client);
+        view.merge(&result.view);
+        transfer_ms.merge(&result.transfer_ms);
+        report.transfers += result.transfers;
+        report.transfer_failures += result.transfer_failures;
+        for (shard, count) in result.bots_per_shard {
+            *report.bots_per_shard.entry(shard).or_default() += count;
+        }
     }
+    report.priority = cli.priority;
+    if cli.priority {
+        report.view = Some(ViewSummary::from(&view));
+    }
+    report.transfer_ms_p50 = transfer_ms.quantile(0.5);
+    report.transfer_ms_p95 = transfer_ms.quantile(0.95);
+    report.transfer_ms_max = transfer_ms.max;
     if !rtts.is_empty() {
         let sum: u64 = rtts.iter().map(|v| *v as u64).sum();
         report.rtt_avg_ms = sum as f64 / rtts.len() as f64;
@@ -375,10 +695,18 @@ struct Config {
     jitter_ms: u32,
     join_token: Option<String>,
     quiet: bool,
+    priority: bool,
+    motions: Arc<Vec<Motion>>,
+    directory: Option<Arc<Directory>>,
 }
 
 #[derive(Default)]
 struct ThreadResult {
+    view: ViewStats,
+    transfer_ms: Hist,
+    transfers: u64,
+    transfer_failures: u64,
+    bots_per_shard: std::collections::BTreeMap<String, u64>,
     created: usize,
     connected: u64,
     welcomed: u64,
@@ -407,9 +735,20 @@ fn run_thread(
     for i in 0..count {
         let global = first + i;
         let name = format!("bot-{global}");
+        let motion = cfg.motions.get(global).copied().unwrap_or(Motion::Classic {
+            center: [0.0, 0.0],
+            phase: global as f32,
+        });
+        let server = match &cfg.directory {
+            Some(directory) => {
+                let (x, z, _) = motion.at(0.0);
+                directory.server_for(x, z)
+            }
+            None => cfg.server,
+        };
         match Client::new_with_token(
             &cfg.pk,
-            cfg.server,
+            server,
             &name,
             cfg.protocol,
             cfg.join_token.as_deref(),
@@ -418,13 +757,16 @@ fn run_thread(
                 // The constructor sends the init just before it returns.
                 let handshake_started = Instant::now();
                 client.set_wan(cfg.loss_pct, cfg.jitter_ms);
-                let col = (global % 100) as f32;
-                let row = (global / 100) as f32;
+                client.set_priority(cfg.priority);
                 bots.push(Bot {
                     client,
+                    next: None,
                     seq: 0,
-                    center: [(col - 50.0) * 20.0, (row - 40.0) * 20.0],
-                    phase: global as f32 * 0.37,
+                    motion,
+                    transfers: 0,
+                    transfer_failures: 0,
+                    snapshots_before: 0,
+                    inputs_before: 0,
                     next_send_ms: (global as u64 % 100) * 10,
                     ever_synced: false,
                     ever_peer: false,
@@ -451,6 +793,73 @@ fn run_thread(
         let now = start.elapsed().as_millis() as u64;
         for bot in &mut bots {
             let _ = bot.client.tick(now);
+            // A transfer order may arrive on the current session at any time,
+            // including in the same tick as the claim answer that made it
+            // current: take it from the client, not from this tick's events.
+            if let Some(transfer) = bot.client.transfer.take() {
+                if bot.next.is_some() {
+                    bot.transfer_failures += 1;
+                }
+                {
+                    // Connect to the new shard while the old session keeps
+                    // the view alive (make before break).
+                    if let Ok(addr) = transfer.addr.parse::<SocketAddr>() {
+                        if let Ok(mut client) = Client::new_with_token(
+                            &cfg.pk,
+                            addr,
+                            &bot.client.name.clone(),
+                            cfg.protocol,
+                            cfg.join_token.as_deref(),
+                        ) {
+                            client.set_wan(cfg.loss_pct, cfg.jitter_ms);
+                            client.set_priority(cfg.priority);
+                            bot.next = Some(NextHop {
+                                client,
+                                transfer,
+                                claimed: false,
+                                since_ms: now,
+                            });
+                        } else {
+                            bot.transfer_failures += 1;
+                        }
+                    } else {
+                        bot.transfer_failures += 1;
+                    }
+                }
+            }
+            let mut finished: Option<bool> = None;
+            if let Some(hop) = bot.next.as_mut() {
+                for event in hop.client.tick(now) {
+                    if let ClientEvent::Claimed(status) = event {
+                        finished = Some(status == 0);
+                    }
+                }
+                if hop.client.welcomed && !hop.claimed {
+                    hop.client
+                        .claim(hop.transfer.player_id, &hop.transfer.secret);
+                    hop.claimed = true;
+                }
+                if finished.is_none() && now.saturating_sub(hop.since_ms) > 10_000 {
+                    finished = Some(false);
+                }
+            }
+            match finished {
+                Some(true) => {
+                    let hop = bot.next.take().expect("hop in progress");
+                    result.transfer_ms.record(now.saturating_sub(hop.since_ms));
+                    result.view.merge(&bot.client.view.stats);
+                    bot.snapshots_before += bot.client.snapshots + bot.client.snapshots8;
+                    bot.inputs_before += bot.client.inputs_sent;
+                    bot.client = hop.client;
+                    bot.transfers += 1;
+                    live.transfers.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(false) => {
+                    bot.next = None;
+                    bot.transfer_failures += 1;
+                }
+                None => {}
+            }
             if bot.handshake_ms.is_none() && bot.client.welcomed {
                 bot.handshake_ms = Some(
                     bot.handshake_started
@@ -462,15 +871,13 @@ fn run_thread(
             if bot.client.welcomed && now >= bot.next_send_ms {
                 bot.seq = bot.seq.wrapping_add(1);
                 let t = now as f32 / 1000.0;
-                let angle = bot.phase + t * 0.15;
-                let x = bot.center[0] + angle.cos() * 6.0;
-                let z = bot.center[1] + angle.sin() * 6.0;
+                let (x, z, yaw) = bot.motion.at(t);
                 bot.client.send_input(&Input {
                     seq: bot.seq,
                     x,
                     y: 0.0,
                     z,
-                    yaw: angle,
+                    yaw,
                     pitch: 0.0,
                     flags: 1 | 512,
                 });
@@ -503,9 +910,12 @@ fn run_thread(
             let peers = bots.iter().filter(|b| b.ever_peer).count() as u64;
             let snapshots = bots
                 .iter()
-                .map(|b| b.client.snapshots + b.client.snapshots8)
+                .map(|b| b.snapshots_before + b.client.snapshots + b.client.snapshots8)
                 .sum::<u64>();
-            let inputs = bots.iter().map(|b| b.client.inputs_sent).sum::<u64>();
+            let inputs = bots
+                .iter()
+                .map(|b| b.inputs_before + b.client.inputs_sent)
+                .sum::<u64>();
             live.connected
                 .fetch_add(connected.saturating_sub(last_connected), Ordering::Relaxed);
             live.welcomed
@@ -529,6 +939,13 @@ fn run_thread(
     }
 
     for bot in &bots {
+        result.view.merge(&bot.client.view.stats);
+        result.transfers += bot.transfers as u64;
+        result.transfer_failures += bot.transfer_failures as u64;
+        *result
+            .bots_per_shard
+            .entry(bot.client.server.to_string())
+            .or_default() += 1;
         if bot.client.connected {
             result.connected += 1;
         }
@@ -541,11 +958,10 @@ fn run_thread(
         if bot.ever_peer {
             result.saw_peers += 1;
         }
-        result.snapshots += bot.client.snapshots + bot.client.snapshots8;
-        result.inputs += bot.client.inputs_sent;
-        result
-            .snapshots_per_client
-            .push(bot.client.snapshots + bot.client.snapshots8);
+        let snapshots = bot.snapshots_before + bot.client.snapshots + bot.client.snapshots8;
+        result.snapshots += snapshots;
+        result.inputs += bot.inputs_before + bot.client.inputs_sent;
+        result.snapshots_per_client.push(snapshots);
         if let Some(ms) = bot.handshake_ms {
             result.handshakes.push(ms);
         }

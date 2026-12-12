@@ -28,6 +28,16 @@ pub const KIND_SNAPSHOT_DELTA_Z: u8 = 17;
 /// Client asks for a full keyframe after it could not apply a delta. The body
 /// is the newest tick it applied, so the server can reset the chain at once.
 pub const KIND_SNAPSHOT_NACK: u8 = 18;
+/// Prioritized snapshot: membership diffed against an acknowledged base,
+/// fresh state only for the entities chosen this frame (see `interest` on the
+/// server and `view` on the client).
+pub const KIND_SNAPSHOT_P: u8 = 19;
+/// Selective reliable ack (see `session::encode_rel_sack`).
+pub const KIND_REL_SACK: u8 = 20;
+/// Server to client, reliable: the player's authority moved to another shard.
+pub const KIND_TRANSFER: u8 = 21;
+/// Client to server, reliable: claim a transferred player with its secret.
+pub const KIND_CLAIM: u8 = 22;
 /// One unreliable fragment of a larger message (for example a protocol-8
 /// snapshot with names and vehicles). Reassembly is best-effort.
 pub const KIND_FRAG: u8 = 12;
@@ -73,6 +83,8 @@ pub const MAX_ENTITIES: usize = 64;
 pub const FLAG_DELTA_CAPABLE: u32 = 1 << 31;
 /// A client sets this bit when it can decompress a snapshot.
 pub const FLAG_COMPRESS_CAPABLE: u32 = 1 << 30;
+/// A client sets this bit when it can apply prioritized snapshots.
+pub const FLAG_PRIORITY_CAPABLE: u32 = 1 << 29;
 /// A keyframe is sent at least this often, in snapshot frames. At 20 Hz this
 /// is 2 seconds, so a lost baseline recovers quickly.
 pub const KEYFRAME_INTERVAL: u32 = 40;
@@ -603,6 +615,226 @@ pub fn quantize_yaw(yaw: f32) -> u16 {
     (deg * 100.0).round() as u16 % 36_000
 }
 
+/// Velocity, centimetres per second, clamped to the i16 range (327 m/s).
+pub fn quantize_vel(mps: f32) -> i16 {
+    let cms = (mps * 100.0).round();
+    if !cms.is_finite() {
+        return 0;
+    }
+    cms.clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+/// The keyframe bit of [`PFrame::flags`]: the frame lists every member.
+pub const PFRAME_KEYFRAME: u8 = 1 << 0;
+/// Relative positions are decimetres instead of centimetres (radius > 320 m).
+pub const PFRAME_DECIMETRES: u8 = 1 << 1;
+/// kind, tick, server_ms, base_tick, flags, self_pos.
+pub const PFRAME_HDR: usize = 1 + 4 + 8 + 4 + 1 + 12;
+/// Bytes of one update without and with velocity.
+pub const PENTRY_BYTES: usize = 11;
+pub const PENTRY_VEL_BYTES: usize = 17;
+/// Highest wire id. Local session slots are below 8,192; ghosts of other
+/// shards' entities use the ids above.
+pub const MAX_WIRE_ID: u16 = 0x7fff;
+const PENTRY_HAS_VEL: u16 = 0x8000;
+
+/// One entity's state in a prioritized snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PEntity {
+    pub id: u16,
+    /// Position relative to the frame's `self_pos`, in the frame's unit.
+    pub rel: [i16; 3],
+    /// Centidegrees, 0..36000.
+    pub yaw: u16,
+    pub flags: u8,
+    /// Centimetres per second, when the entity moves.
+    pub vel: Option<[i16; 3]>,
+}
+
+/// A prioritized snapshot. A keyframe lists every member; a delta names its
+/// acknowledged base, the members renamed or removed since it, and fresh
+/// state for the entities chosen this frame. A member that is in neither list
+/// keeps the newest state the client holds for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PFrame {
+    pub tick: u32,
+    pub server_ms: u64,
+    pub base_tick: u32,
+    pub flags: u8,
+    pub self_pos: [f32; 3],
+    /// (old id, new id): the same entity under a new id, for example when a
+    /// shard handoff turns a ghost into a local player.
+    pub renamed: Vec<(u16, u16)>,
+    pub removed: Vec<u16>,
+    pub updates: Vec<PEntity>,
+}
+
+impl PFrame {
+    pub fn keyframe(&self) -> bool {
+        self.flags & PFRAME_KEYFRAME != 0
+    }
+
+    /// Metres per unit of `PEntity::rel`.
+    pub fn unit_m(&self) -> f32 {
+        if self.flags & PFRAME_DECIMETRES != 0 {
+            0.1
+        } else {
+            0.01
+        }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        PFRAME_HDR
+            + 1
+            + self.renamed.len() * 4
+            + 1
+            + self.removed.len() * 2
+            + 1
+            + self
+                .updates
+                .iter()
+                .map(|entity| {
+                    if entity.vel.is_some() {
+                        PENTRY_VEL_BYTES
+                    } else {
+                        PENTRY_BYTES
+                    }
+                })
+                .sum::<usize>()
+    }
+
+    /// Encode. Lists are limited to 255 entries each; the planner keeps them
+    /// far below that.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.push(KIND_SNAPSHOT_P);
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.server_ms.to_le_bytes());
+        out.extend_from_slice(&self.base_tick.to_le_bytes());
+        out.push(self.flags);
+        for value in self.self_pos {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let renamed = self.renamed.len().min(255);
+        out.push(renamed as u8);
+        for (from, to) in self.renamed.iter().take(renamed) {
+            out.extend_from_slice(&(from & MAX_WIRE_ID).to_le_bytes());
+            out.extend_from_slice(&(to & MAX_WIRE_ID).to_le_bytes());
+        }
+        let removed = self.removed.len().min(255);
+        out.push(removed as u8);
+        for id in self.removed.iter().take(removed) {
+            out.extend_from_slice(&(id & MAX_WIRE_ID).to_le_bytes());
+        }
+        let updates = self.updates.len().min(255);
+        out.push(updates as u8);
+        for entity in self.updates.iter().take(updates) {
+            let mut id = entity.id & MAX_WIRE_ID;
+            if entity.vel.is_some() {
+                id |= PENTRY_HAS_VEL;
+            }
+            out.extend_from_slice(&id.to_le_bytes());
+            for value in entity.rel {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&entity.yaw.to_le_bytes());
+            out.push(entity.flags);
+            if let Some(vel) = entity.vel {
+                for value in vel {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<PFrame> {
+        if data.len() < PFRAME_HDR + 3 || data[0] != KIND_SNAPSHOT_P {
+            bail!("not a prioritized snapshot");
+        }
+        let u16_at = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+        let i16_at = |at: usize| i16::from_le_bytes([data[at], data[at + 1]]);
+        let f32_at = |at: usize| f32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let mut frame = PFrame {
+            tick: u32::from_le_bytes(data[1..5].try_into().unwrap()),
+            server_ms: u64::from_le_bytes(data[5..13].try_into().unwrap()),
+            base_tick: u32::from_le_bytes(data[13..17].try_into().unwrap()),
+            flags: data[17],
+            self_pos: [f32_at(18), f32_at(22), f32_at(26)],
+            ..Default::default()
+        };
+        if frame.flags & !(PFRAME_KEYFRAME | PFRAME_DECIMETRES) != 0 {
+            bail!("prioritized snapshot has unknown flags");
+        }
+        if !frame.self_pos.iter().all(|value| value.is_finite()) {
+            bail!("prioritized snapshot has a non-finite position");
+        }
+        let mut at = PFRAME_HDR;
+        let renamed = data[at] as usize;
+        at += 1;
+        if at + renamed * 4 > data.len() {
+            bail!("renamed list is short");
+        }
+        for _ in 0..renamed {
+            frame
+                .renamed
+                .push((u16_at(at) & MAX_WIRE_ID, u16_at(at + 2) & MAX_WIRE_ID));
+            at += 4;
+        }
+        if at >= data.len() {
+            bail!("no removed count");
+        }
+        let removed = data[at] as usize;
+        at += 1;
+        if at + removed * 2 > data.len() {
+            bail!("removed list is short");
+        }
+        for _ in 0..removed {
+            frame.removed.push(u16_at(at) & MAX_WIRE_ID);
+            at += 2;
+        }
+        if at >= data.len() {
+            bail!("no update count");
+        }
+        let updates = data[at] as usize;
+        at += 1;
+        for _ in 0..updates {
+            if at + PENTRY_BYTES > data.len() {
+                bail!("update is short");
+            }
+            let raw = u16_at(at);
+            let mut entity = PEntity {
+                id: raw & MAX_WIRE_ID,
+                rel: [i16_at(at + 2), i16_at(at + 4), i16_at(at + 6)],
+                yaw: u16_at(at + 8),
+                flags: data[at + 10],
+                vel: None,
+            };
+            at += PENTRY_BYTES;
+            if raw & PENTRY_HAS_VEL != 0 {
+                if at + 6 > data.len() {
+                    bail!("update velocity is short");
+                }
+                entity.vel = Some([i16_at(at), i16_at(at + 2), i16_at(at + 4)]);
+                at += 6;
+            }
+            if entity.yaw >= 36_000 {
+                bail!("update yaw is out of range");
+            }
+            frame.updates.push(entity);
+        }
+        if at != data.len() {
+            bail!("prioritized snapshot has trailing bytes");
+        }
+        Ok(frame)
+    }
+}
+
 /// Reliable frame. A reliable message must fit in one datagram and is
 /// retransmitted until the peer acknowledges it.
 #[derive(Clone, Debug)]
@@ -790,6 +1022,67 @@ mod tests {
         assert!(decompress(&[10, 0, 5]).is_err());
         assert!(decompress(&[5, 0, 4, 1, 2, 3, 4, 5]).is_ok());
         assert!(decompress(&[1, 0, 4, 9, 9, 9, 9]).is_err());
+    }
+
+    #[test]
+    fn pframe_roundtrips_with_and_without_velocity() {
+        let frame = PFrame {
+            tick: 77,
+            server_ms: 123_456,
+            base_tick: 70,
+            flags: PFRAME_DECIMETRES,
+            self_pos: [1.5, -2.0, 3.25],
+            renamed: vec![(9000, 12)],
+            removed: vec![4, 8191, 9001],
+            updates: vec![
+                PEntity {
+                    id: 12,
+                    rel: [100, -5, 3],
+                    yaw: 35_999,
+                    flags: 2,
+                    vel: Some([1500, 0, -32_000]),
+                },
+                PEntity {
+                    id: 13,
+                    rel: [0, 0, 0],
+                    yaw: 0,
+                    flags: 0,
+                    vel: None,
+                },
+            ],
+        };
+        let bytes = frame.encode();
+        assert_eq!(bytes.len(), frame.encoded_len());
+        let decoded = PFrame::decode(&bytes).unwrap();
+        assert_eq!(decoded, frame);
+        assert!((decoded.unit_m() - 0.1).abs() < 1e-6);
+        assert!(!decoded.keyframe());
+    }
+
+    #[test]
+    fn pframe_rejects_truncation_and_bad_fields() {
+        let frame = PFrame {
+            tick: 1,
+            flags: PFRAME_KEYFRAME,
+            updates: vec![PEntity {
+                id: 1,
+                vel: Some([1, 2, 3]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = frame.encode();
+        for cut in 0..bytes.len() {
+            assert!(PFrame::decode(&bytes[..cut]).is_err(), "cut {cut} decoded");
+        }
+        let mut bad = bytes.clone();
+        bad[17] = 0x80;
+        assert!(PFrame::decode(&bad).is_err());
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(PFrame::decode(&long).is_err());
+        assert_eq!(quantize_vel(1000.0), i16::MAX);
+        assert_eq!(quantize_vel(f32::NAN), 0);
     }
 
     #[test]

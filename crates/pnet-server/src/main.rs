@@ -81,6 +81,8 @@ enum Command {
         bind: String,
         #[arg(long, default_value_t = 39080)]
         port: u16,
+        #[command(flatten)]
+        cells: CellArgs,
     },
     /// Issue a signed, expiring join token. Print it to stdout.
     Token {
@@ -93,6 +95,65 @@ enum Command {
         ttl_seconds: u64,
     },
     Serve(ServeArgs),
+}
+
+/// Dynamic cell map that the rendezvous plans for multi-shard regions.
+#[derive(clap::Args, Clone, Debug)]
+struct CellArgs {
+    /// Plan cell maps: split crowded cells, rebalance shards, merge quiet ones.
+    #[arg(long)]
+    cells: bool,
+    /// South-west corner of each region, metres.
+    #[arg(long, default_value_t = -1000.0, allow_hyphen_values = true)]
+    cells_origin_x: f32,
+    #[arg(long, default_value_t = -1000.0, allow_hyphen_values = true)]
+    cells_origin_z: f32,
+    /// Side of the square region, metres.
+    #[arg(long, default_value_t = 2000.0)]
+    cells_size: f32,
+    #[arg(long, default_value_t = 5)]
+    cells_depth: u8,
+    /// Never split below this cell side, metres.
+    #[arg(long, default_value_t = 125.0)]
+    cells_min_m: f32,
+    /// Split a cell above this many players.
+    #[arg(long, default_value_t = 400)]
+    cells_split: u32,
+    /// Merge four siblings below this many players together.
+    #[arg(long, default_value_t = 120)]
+    cells_merge: u32,
+    #[arg(long, default_value_t = 10_000)]
+    cells_cooldown_ms: u64,
+    /// Refuse a split whose borders would carry more crossings per second.
+    #[arg(long, default_value_t = 40.0)]
+    cells_max_handoffs: f32,
+    /// Players this close to another shard's cells are ghosted to it, metres.
+    /// Keep it at least the interest radius.
+    #[arg(long, default_value_t = 160.0)]
+    cells_halo: f32,
+    /// A player must be this far inside another shard's cell to move.
+    #[arg(long, default_value_t = 8.0)]
+    cells_margin: f32,
+    #[arg(long, default_value_t = 2_000)]
+    cells_plan_ms: u64,
+}
+
+impl CellArgs {
+    fn config(&self) -> pnet_core::cells::CellConfig {
+        pnet_core::cells::CellConfig {
+            origin: [self.cells_origin_x, self.cells_origin_z],
+            size_m: self.cells_size,
+            max_depth: self.cells_depth,
+            min_cell_m: self.cells_min_m,
+            split_players: self.cells_split,
+            merge_players: self.cells_merge,
+            cooldown_ms: self.cells_cooldown_ms,
+            max_handoffs_per_s: self.cells_max_handoffs,
+            halo_m: self.cells_halo,
+            border_margin_m: self.cells_margin,
+            ..pnet_core::cells::CellConfig::default()
+        }
+    }
 }
 
 #[derive(clap::Args, Clone)]
@@ -231,6 +292,47 @@ struct ServeArgs {
     /// Append each committed handoff entity to this JSON Lines file.
     #[arg(long)]
     handoff_report: Option<PathBuf>,
+    /// Send prioritized snapshots (interest management, LOD tiers, smoothing
+    /// data) to compact clients that declare support.
+    #[arg(long)]
+    priority_snapshots: bool,
+    /// Prioritized snapshots: enter radius, metres (members leave 20 m later).
+    #[arg(long, default_value_t = 150.0)]
+    interest_radius: f32,
+    /// Prioritized snapshots: most entities one viewer tracks.
+    #[arg(long, default_value_t = 64)]
+    interest_members: usize,
+    /// Prioritized snapshots: entities refreshed per frame (besides forced).
+    #[arg(long, default_value_t = 24)]
+    interest_budget: usize,
+    /// Prioritized snapshots: new members admitted per frame.
+    #[arg(long, default_value_t = 8)]
+    interest_enters: usize,
+    /// Run as shard N of a multi-shard region (needs --shard-rendezvous,
+    /// --handoff-key and --handoff-trust for every peer).
+    #[arg(long)]
+    shard_id: Option<u32>,
+    /// Rendezvous registry address (HOST:PORT) that plans the cell map.
+    #[arg(long)]
+    shard_rendezvous: Option<String>,
+    /// Game address other shards hand clients to. Default: --bind:--port.
+    #[arg(long)]
+    shard_game_addr: Option<String>,
+    /// Mesh control listener (TCP: handoffs, edge events).
+    #[arg(long, default_value = "127.0.0.1:0")]
+    shard_control: String,
+    /// Mesh ghost socket (UDP: halo stream).
+    #[arg(long, default_value = "127.0.0.1:0")]
+    shard_mesh: String,
+    /// Audit log of every handoff and edge event (JSON Lines).
+    #[arg(long)]
+    shard_audit: Option<PathBuf>,
+    /// Test generator: border blasts per second (0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    edge_test_blasts: f32,
+    /// Test generator: damage events at other shards' ghosts per second.
+    #[arg(long, default_value_t = 0.0)]
+    edge_test_damage: f32,
 }
 
 fn main() -> Result<()> {
@@ -290,14 +392,14 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Rendezvous { bind, port } => run_rendezvous(&bind, port),
+        Command::Rendezvous { bind, port, cells } => run_rendezvous(&bind, port, &cells),
         Command::Serve(args) => run(args),
     }
 }
 
 /// Small blocking HTTP registry. It uses the same request handler as the unit
 /// tests, so the lookup rules are tested without sockets.
-fn run_rendezvous(bind: &str, port: u16) -> Result<()> {
+fn run_rendezvous(bind: &str, port: u16, cells: &CellArgs) -> Result<()> {
     use tiny_http::{Header, Response, Server};
 
     let address: IpAddr = bind.parse().context("invalid rendezvous bind")?;
@@ -310,7 +412,14 @@ fn run_rendezvous(bind: &str, port: u16) -> Result<()> {
     let _ = address;
     let json =
         Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).expect("static header");
-    let mut registry = Registry::new();
+    let mut registry = if cells.cells {
+        let config = cells.config();
+        config.validate().map_err(|error| anyhow::anyhow!("cell config: {error}"))?;
+        tracing::info!(?config, "rendezvous plans cell maps");
+        Registry::with_cells(config, cells.cells_plan_ms)
+    } else {
+        Registry::new()
+    };
     let mut next_prune = now_ms() + 30_000;
     for mut request in server.incoming_requests() {
         let mut body = Vec::new();
@@ -418,6 +527,76 @@ fn start_handoff(args: &ServeArgs) -> Result<()> {
         on_commit,
     );
     Ok(())
+}
+
+/// Shard mode: handoff keys, peers' trusted keys, rendezvous and mesh sockets.
+fn build_shard(args: &ServeArgs) -> Result<Option<pnet_core::shard::ShardConfig>> {
+    let Some(id) = args.shard_id else {
+        return Ok(None);
+    };
+    if args.handoff_port.is_some() {
+        bail!("--shard-id runs its own mesh control listener; drop --handoff-port");
+    }
+    if Protocol::parse(&args.protocol)? != Protocol::Compact {
+        bail!("shard mode drives the compact world for now; use --protocol compact");
+    }
+    let key_path = args
+        .handoff_key
+        .as_deref()
+        .context("--shard-id needs --handoff-key (32-byte Ed25519 secret)")?;
+    let signing_key = read_handoff_key(key_path)?;
+    let mut trusted = Vec::new();
+    for entry in &args.handoff_trust {
+        let (source, path) = entry
+            .split_once('=')
+            .with_context(|| format!("--handoff-trust {entry} must be SHARD_ID=PATH"))?;
+        let source: u32 = source
+            .parse()
+            .with_context(|| format!("invalid trusted shard id in {entry}"))?;
+        trusted.push((ShardId(source), read_handoff_key(Path::new(path))?));
+    }
+    let public_key_path = args
+        .public_key
+        .clone()
+        .unwrap_or_else(|| args.key.with_file_name("server.pub"));
+    let public_key = std::fs::read(&public_key_path)
+        .with_context(|| format!("read {}", public_key_path.display()))?;
+    let key_sha256: [u8; 32] = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&public_key).into()
+    };
+    let rendezvous = args
+        .shard_rendezvous
+        .as_deref()
+        .context("--shard-id needs --shard-rendezvous HOST:PORT")?
+        .parse::<SocketAddr>()
+        .context("--shard-rendezvous must be IP:PORT")?;
+    let mut shard = pnet_core::shard::ShardConfig::new(id, signing_key);
+    shard.region = args.region.clone();
+    shard.rendezvous = Some(rendezvous);
+    shard.game_addr = args
+        .shard_game_addr
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", args.bind, args.port));
+    shard.control_bind = args.shard_control.parse().context("--shard-control must be IP:PORT")?;
+    shard.mesh_bind = args.shard_mesh.parse().context("--shard-mesh must be IP:PORT")?;
+    shard.trusted = trusted;
+    shard.key_sha256 = key_sha256;
+    shard.max_players = args.sessions as u32;
+    shard.audit = args.shard_audit.clone();
+    shard.edge_test = pnet_core::shard::EdgeTest {
+        blasts_per_s: args.edge_test_blasts,
+        damage_per_s: args.edge_test_damage,
+        blast_radius_m: 20.0,
+    };
+    tracing::info!(
+        shard = id,
+        region = %shard.region,
+        game = %shard.game_addr,
+        peers_trusted = shard.trusted.len(),
+        "shard mode"
+    );
+    Ok(Some(shard))
 }
 
 fn env_token(names: &[&str]) -> Option<String> {
@@ -575,7 +754,20 @@ fn run(args: ServeArgs) -> Result<()> {
         tracing::warn!("LEONIDAMP_SERVER_TOKEN is not set; admin HTTP API disabled");
     }
 
-    start_handoff(&args)?;
+    let shard = build_shard(&args)?;
+    if shard.is_none() {
+        start_handoff(&args)?;
+    }
+    let interest = pnet_core::interest::InterestConfig {
+        radius_m: args.interest_radius,
+        max_members: args.interest_members,
+        update_budget: args.interest_budget,
+        enter_budget: args.interest_enters,
+        ..pnet_core::interest::InterestConfig::default()
+    };
+    interest
+        .validate()
+        .map_err(|error| anyhow::anyhow!("interest settings: {error}"))?;
 
     let backend = if protocol == Protocol::Game {
         Some(Arc::new(LeonidaBackend::new(
@@ -616,6 +808,10 @@ fn run(args: ServeArgs) -> Result<()> {
         backend: backend_dyn,
         shutdown: Some(shutdown),
         metrics: Some(metrics),
+        priority_snapshots: args.priority_snapshots,
+        interest,
+        reliable: pnet_core::session::RelPolicy::default(),
+        shard,
     };
 
     let server = Server::new(cfg, secret)?;

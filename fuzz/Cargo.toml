@@ -49,3 +49,10 @@ path = "fuzz_targets/join_token.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "scale_frames"
+path = "fuzz_targets/scale_frames.rs"
+test = false
+doc = false
+bench = false

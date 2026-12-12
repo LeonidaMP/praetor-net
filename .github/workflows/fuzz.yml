@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [init_meta, packet_open, snapshot, input_frag, join_token]
+        target: [init_meta, packet_open, snapshot, input_frag, join_token, scale_frames]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

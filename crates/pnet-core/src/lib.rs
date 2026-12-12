@@ -8,6 +8,7 @@
 //! The stack is standalone: it does not contain a game client, launcher, mod
 //! or game server.
 
+pub mod cells;
 pub mod client;
 pub mod crypto;
 pub mod flow;
@@ -15,6 +16,7 @@ pub mod game_backend;
 pub mod game_protocol;
 pub mod handoff;
 pub mod handoff_transport;
+pub mod interest;
 pub mod join;
 pub mod metrics;
 pub mod npcs;
@@ -24,7 +26,9 @@ pub mod proto8;
 pub mod rendezvous;
 pub mod server;
 pub mod session;
+pub mod shard;
 pub mod vehicles;
+pub mod view;
 pub mod world;
 
 pub const VERSION: &str = "PRAETOR-NET/1";

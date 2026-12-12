@@ -29,7 +29,10 @@ use crate::packet::{
 };
 use crate::proto::{self, Input, Welcome};
 use crate::proto8;
-use crate::session::{decode_rel_ack, encode_rel_ack, PathCandidate, Session};
+use crate::session::{
+    decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, PathCandidate, RelPolicy,
+    RelStats, ReliableTx, Session,
+};
 use crate::vehicles::EventOutcome;
 use crate::world::{World, SLOT_COUNT, SLOT_MASK};
 
@@ -141,6 +144,15 @@ pub struct ServerConfig {
     pub shutdown: Option<Arc<AtomicBool>>,
     /// Optional sink rendered at the loopback `/metrics` endpoint.
     pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    /// Send prioritized snapshots (interest management, LOD, smoothing) to
+    /// compact clients that declare support for them.
+    pub priority_snapshots: bool,
+    /// Interest and prioritization settings for prioritized snapshots.
+    pub interest: crate::interest::InterestConfig,
+    /// Reliable queue policy: window, class caps and deadlines.
+    pub reliable: RelPolicy,
+    /// Run as one shard of a multi-shard region (cells, handoff, ghosts).
+    pub shard: Option<crate::shard::ShardConfig>,
 }
 
 impl Default for ServerConfig {
@@ -178,6 +190,10 @@ impl Default for ServerConfig {
             backend: None,
             shutdown: None,
             metrics: None,
+            priority_snapshots: false,
+            interest: crate::interest::InterestConfig::default(),
+            reliable: RelPolicy::default(),
+            shard: None,
         }
     }
 }
@@ -274,6 +290,20 @@ pub struct ServerReport {
     pub flow_cwnd_bytes_avg: f64,
     pub flow_rtt_ms_avg: f64,
     pub flow_paced: u64,
+    /// Prioritized snapshots sent.
+    pub priority_snapshots: u64,
+    /// Interest management over all sessions (live and closed).
+    pub interest: crate::interest::InterestStats,
+    /// Reliable queues over all sessions (live and closed).
+    pub reliable: RelStats,
+    /// Sessions closed because their essential reliable backlog overflowed
+    /// or a reliable frame stayed unacknowledged too long.
+    pub reliable_overflow_closed: u64,
+    /// Reliable messages waiting or in flight right now, all sessions.
+    pub reliable_queued_now: u64,
+    pub reliable_in_flight_now: u64,
+    /// Multi-shard counters, when this server runs as a shard.
+    pub shard: Option<crate::shard::ShardStats>,
 }
 
 struct Pending {
@@ -339,6 +369,11 @@ struct Counters {
     send_errors: u64,
     recv_errors: u64,
     sessions_peak: usize,
+    priority_snapshots: u64,
+    reliable_overflow_closed: u64,
+    /// Stats of closed sessions, so the report covers the whole run.
+    retired_interest: crate::interest::InterestStats,
+    retired_reliable: RelStats,
 }
 
 pub struct Server {
@@ -388,6 +423,7 @@ pub struct Server {
     snapshot_pass_last_ms: u64,
     snapshot_pass_max_ms: u64,
     loop_lag_max_ms: u64,
+    shard: Option<crate::shard::ShardLink>,
 }
 
 impl Server {
@@ -401,6 +437,13 @@ impl Server {
         let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)
             .parse()
             .context("invalid bind address")?;
+        if cfg.shard.is_some() && cfg.backend.is_some() {
+            bail!("shard mode drives the built-in world; it cannot run with a game backend yet");
+        }
+        let shard = match cfg.shard.clone() {
+            Some(shard_cfg) => Some(crate::shard::ShardLink::start(shard_cfg)?),
+            None => None,
+        };
         let socket = UdpSocket::bind(addr)?;
         let sref = SockRef::from(&socket);
         let _ = sref.set_recv_buffer_size(16 * 1024 * 1024);
@@ -568,6 +611,7 @@ impl Server {
             snapshot_pass_last_ms: 0,
             snapshot_pass_max_ms: 0,
             loop_lag_max_ms: 0,
+            shard,
         })
     }
 
@@ -614,6 +658,7 @@ impl Server {
             }
             self.drain_verify_results(now);
             self.drain_results(now);
+            self.shard_step(now);
             if now >= self.next_tick_ms {
                 if let Some(backend) = self.backend.clone() {
                     self.backend_tick = self.backend_tick.wrapping_add(1);
@@ -669,6 +714,17 @@ impl Server {
             }
         }
         self.publish_metrics();
+        if let Some(link) = self.shard.as_mut() {
+            let now = self.start.elapsed().as_millis() as u64;
+            let ctx = crate::shard::ShardCtx {
+                world: &mut self.world,
+                slots: &mut self.slots,
+                socket: &self.socket,
+                now,
+                unix_ms: self.unix_start_ms + now,
+            };
+            link.flush_audit(&ctx);
+        }
         let report = self.report();
         if !self.cfg.quiet {
             println!("{}", serde_json::to_string(&report)?);
@@ -681,6 +737,44 @@ impl Server {
 
     fn now_ms(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
+    }
+
+    /// One step of the multi-shard runtime (cheap unless a timer is due).
+    fn shard_step(&mut self, now: u64) {
+        let Some(link) = self.shard.as_mut() else {
+            return;
+        };
+        let mut ctx = crate::shard::ShardCtx {
+            world: &mut self.world,
+            slots: &mut self.slots,
+            socket: &self.socket,
+            now,
+            unix_ms: self.unix_start_ms + now,
+        };
+        link.tick(&mut ctx);
+    }
+
+    /// A transferred client claims its player with the one-time secret.
+    fn on_claim(&mut self, slot: u32, body: &[u8], now: u64) {
+        let status = match self.shard.as_mut() {
+            Some(link) => {
+                let mut ctx = crate::shard::ShardCtx {
+                    world: &mut self.world,
+                    slots: &mut self.slots,
+                    socket: &self.socket,
+                    now,
+                    unix_ms: self.unix_start_ms + now,
+                };
+                link.claim(slot, body, &mut ctx)
+            }
+            None => 1,
+        };
+        if let Some(session) = self.slots[slot as usize].as_mut() {
+            session
+                .rel_tx
+                .enqueue(proto::KIND_CLAIM, &[status], session.rel_rx.ack(), now);
+            let _ = session.send_due_reliable(&self.socket, now);
+        }
     }
 
     fn report(&self) -> ServerReport {
@@ -755,7 +849,42 @@ impl Server {
             flow_cwnd_bytes_avg: flow.2,
             flow_rtt_ms_avg: flow.3,
             flow_paced: flow.4,
+            priority_snapshots: self.counters.priority_snapshots,
+            interest: self.interest_totals(),
+            reliable: self.reliable_totals(),
+            reliable_overflow_closed: self.counters.reliable_overflow_closed,
+            reliable_queued_now: self
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| s.rel_tx.queued() as u64)
+                .sum(),
+            reliable_in_flight_now: self
+                .slots
+                .iter()
+                .flatten()
+                .map(|s| s.rel_tx.in_flight() as u64)
+                .sum(),
+            shard: self.shard.as_ref().map(|link| link.stats.clone()),
         }
+    }
+
+    fn interest_totals(&self) -> crate::interest::InterestStats {
+        let mut total = self.counters.retired_interest;
+        for session in self.slots.iter().flatten() {
+            if let Some(interest) = &session.interest {
+                total.add(&interest.stats);
+            }
+        }
+        total
+    }
+
+    fn reliable_totals(&self) -> RelStats {
+        let mut total = self.counters.retired_reliable;
+        for session in self.slots.iter().flatten() {
+            total.add(&session.rel_tx.stats);
+        }
+        total
     }
 
     /// Publish a snapshot of the counters for the metrics endpoint. Runs on
@@ -904,6 +1033,24 @@ impl Server {
             }
             _ => 0.0,
         };
+        let shard_status = self.shard.as_ref().map(|link| {
+            serde_json::json!({
+                "id": link.id(),
+                "epoch": link.stats.map_epoch,
+                "cells": link.stats.cells_owned,
+                "ghosts": link.stats.ghosts,
+                "exports": link.stats.exports_committed,
+                "export_fail": link.stats.exports_failed,
+                "in_flight": link.stats.exports_in_flight,
+                "imports": link.stats.imports_committed,
+                "claims": link.stats.claims,
+                "claim_timeouts": link.stats.claim_timeouts,
+                "handoff_p95_ms": link.stats.handoff_ms.quantile(0.95),
+                "events_applied": link.stats.events_applied,
+                "events_dup": link.stats.events_duplicate,
+                "events_dropped": link.stats.events_dropped,
+            })
+        });
         let status = serde_json::json!({
             "event": "status",
             "uptime_ms": now,
@@ -932,6 +1079,12 @@ impl Server {
             "flow_cwnd_bytes_avg": (flow.2 * 10.0).round() / 10.0,
             "flow_rtt_ms_avg": (flow.3 * 10.0).round() / 10.0,
             "flow_paced": flow.4,
+            "priority_snapshots": self.counters.priority_snapshots,
+            "rel_queued": self.slots.iter().flatten().map(|s| s.rel_tx.queued()).sum::<usize>(),
+            "rel_in_flight": self.slots.iter().flatten().map(|s| s.rel_tx.in_flight()).sum::<usize>(),
+            "rel_dropped": self.slots.iter().flatten().map(|s| s.rel_tx.dropped).sum::<u64>(),
+            "rel_overflow_closed": self.counters.reliable_overflow_closed,
+            "shard": shard_status,
         });
         println!("{status}");
         self.status_last_ms = now;
@@ -1026,6 +1179,11 @@ impl Server {
                     }
                     match body[0] {
                         proto::KIND_INPUT => {
+                            if session.transfer_out {
+                                // Authority moved to another shard; this session
+                                // only watches until the client has moved.
+                                return;
+                            }
                             if let Some(input) = Input::decode(body) {
                                 if input.seq <= session.last_input_seq {
                                     return;
@@ -1034,6 +1192,8 @@ impl Server {
                                     input.flags & proto::FLAG_DELTA_CAPABLE != 0;
                                 session.compress_enabled = self.cfg.compress_snapshots
                                     && input.flags & proto::FLAG_COMPRESS_CAPABLE != 0;
+                                session.priority_enabled = self.cfg.priority_snapshots
+                                    && input.flags & proto::FLAG_PRIORITY_CAPABLE != 0;
                                 session.last_input_seq = input.seq;
                                 session.inputs += 1;
                                 self.counters.inputs += 1;
@@ -1147,11 +1307,24 @@ impl Server {
                             self.counters.packets_out += 1;
                             self.counters.bytes_out += n as u64;
                         }
+                        // Frames held beyond a gap: tell the peer, so it does
+                        // not resend them with the missing one.
+                        if let Some((next, bits)) = session.rel_rx.sack() {
+                            let sack = encode_rel_sack(next, bits);
+                            if let Ok(n) =
+                                session.send_plain(&self.socket, TYPE_REL_ACK, &sack, now)
+                            {
+                                self.counters.packets_out += 1;
+                                self.counters.bytes_out += n as u64;
+                            }
+                        }
                     }
                 }
                 TYPE_REL_ACK => {
                     if let Some(ack) = decode_rel_ack(body) {
                         session.rel_tx.ack(ack);
+                    } else if let Some((next, bits)) = decode_rel_sack(body) {
+                        session.rel_tx.sack(next, bits);
                     }
                 }
                 _ => {}
@@ -1166,6 +1339,10 @@ impl Server {
     }
 
     fn on_reliable(&mut self, slot: u32, kind: u8, body: Vec<u8>, now: u64) {
+        if kind == proto::KIND_CLAIM {
+            self.on_claim(slot, &body, now);
+            return;
+        }
         // Reliable application frames belong to protocol 8. A compact bot must
         // not be able to inject them (the 8k flood was exactly this path).
         if self.cfg.protocol != Protocol::Game {
@@ -1795,7 +1972,7 @@ impl Server {
         }
         let pending = self.pending.remove(&addr).expect("checked above");
         let handshake = pending.handshake.expect("checked above");
-        let session = Session::new(
+        let mut session = Session::new(
             pending.conn,
             pending.slot,
             addr,
@@ -1805,6 +1982,11 @@ impl Server {
             self.cfg.snapshot_hz,
             self.cfg.rekey_records,
         );
+        session.rel_tx = ReliableTx::with_policy(self.cfg.reliable);
+        if let Some(link) = &self.shard {
+            // Globally unique across the region: the id travels with handoffs.
+            session.player_id = link.player_id_for(pending.slot);
+        }
         self.slots[pending.slot as usize] = Some(session);
         // The session now owns the slot; do not put it back on the free list.
         self.reserved[pending.slot as usize] = false;
@@ -1869,7 +2051,10 @@ impl Server {
             return;
         }
         let protocol = self.cfg.protocol;
-        let player_id = slot as u64 + 1;
+        let player_id = self.slots[slot as usize]
+            .as_ref()
+            .map(|session| session.player_id)
+            .unwrap_or(slot as u64 + 1);
         let tick_hz = self.cfg.tick_hz.min(u16::MAX as u32) as u16;
         let snap_hz = self.cfg.snapshot_hz.min(u16::MAX as u32) as u16;
         let server_name = self.cfg.server_name.clone();
@@ -1966,7 +2151,7 @@ impl Server {
         let frame_ref = &frame;
         let backend = self.backend.as_deref();
         let world_snapshot = self.world_snapshot;
-        let (sent, bytes, errors, deltas, compressed) = std::thread::scope(|scope| {
+        let (sent, bytes, errors, deltas, compressed, prioritized) = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for (index, slice) in self.slots.chunks_mut(chunk_size).enumerate() {
                 handles.push(scope.spawn(move || {
@@ -1988,17 +2173,26 @@ impl Server {
             let mut errors = 0u64;
             let mut deltas = 0u64;
             let mut compressed = 0u64;
+            let mut prioritized = 0u64;
             for handle in handles {
-                let (chunk_sent, chunk_bytes, chunk_errors, chunk_deltas, chunk_compressed) =
-                    handle.join().expect("sender panicked");
+                let (
+                    chunk_sent,
+                    chunk_bytes,
+                    chunk_errors,
+                    chunk_deltas,
+                    chunk_compressed,
+                    chunk_prioritized,
+                ) = handle.join().expect("sender panicked");
                 sent += chunk_sent;
                 bytes += chunk_bytes;
                 errors += chunk_errors;
                 deltas += chunk_deltas;
                 compressed += chunk_compressed;
+                prioritized += chunk_prioritized;
             }
-            (sent, bytes, errors, deltas, compressed)
+            (sent, bytes, errors, deltas, compressed, prioritized)
         });
+        self.counters.priority_snapshots += prioritized;
         self.counters.packets_out += sent;
         self.counters.bytes_out += bytes;
         self.counters.snapshots_sent += sent;
@@ -2042,12 +2236,35 @@ impl Server {
         let mut stale_slots = Vec::new();
         let mut stale_players = Vec::new();
         for slot in 0..self.slots.len() {
-            let stale = self.slots[slot]
+            let (idle, overflowed) = self.slots[slot]
                 .as_ref()
-                .map(|s| now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS)
-                .unwrap_or(false);
-            if stale {
+                .map(|s| {
+                    (
+                        now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS,
+                        s.rel_tx.overflowed(),
+                    )
+                })
+                .unwrap_or((false, false));
+            if overflowed && !idle {
+                // The essential backlog overflowed or a reliable frame stayed
+                // unacknowledged for the stall limit: the ordered channel can
+                // no longer keep its promise. Close instead of stalling.
+                self.counters.reliable_overflow_closed += 1;
+                tracing::warn!(slot, "reliable channel overflowed: closing the session");
+            }
+            if idle || overflowed {
                 if let Some(session) = self.slots[slot].take() {
+                    if let Some(link) = self.shard.as_mut() {
+                        link.on_session_closed(
+                            session.player_id,
+                            session.slot,
+                            self.unix_start_ms + now,
+                        );
+                    }
+                    self.counters.retired_reliable.add(&session.rel_tx.stats);
+                    if let Some(interest) = &session.interest {
+                        self.counters.retired_interest.add(&interest.stats);
+                    }
                     stale_slots.push(session.slot);
                     if session.joined {
                         stale_players.push(session.player_id);
@@ -2144,13 +2361,15 @@ fn send_chunk(
     now: u64,
     server_ms: u64,
     world_snapshot: proto8::WorldSnapshot,
-) -> (u64, u64, u64, u64, u64) {
+) -> (u64, u64, u64, u64, u64, u64) {
     let mut plain = Vec::with_capacity(1024);
     let mut sent = 0u64;
     let mut bytes = 0u64;
     let mut errors = 0u64;
     let mut deltas = 0u64;
     let mut compressed = 0u64;
+    let mut prioritized = 0u64;
+    let mut candidates: Vec<crate::interest::Candidate> = Vec::with_capacity(256);
     for (offset, slot) in sessions.iter_mut().enumerate() {
         let Some(session) = slot.as_mut() else {
             continue;
@@ -2158,10 +2377,42 @@ fn send_chunk(
         if !session.confirmed || !session.joined {
             continue;
         }
+        // A session whose player moved to another shard keeps its view only
+        // while the client still talks to it: once the client has gone quiet
+        // for a second it has moved, and every frame would be a wasted
+        // keyframe (no acknowledgements come back).
+        let quiet_ms = now.saturating_sub(session.last_seen_ms);
+        if session.transfer_out && quiet_ms > 1_000 {
+            continue;
+        }
+        // A prioritized viewer that has sent nothing (inputs, acks, pings) for
+        // two seconds is gone or stalled. Without its acks every frame would be
+        // a keyframe until the idle sweep closes it: pause until it talks.
+        if session.priority_enabled && quiet_ms > 2_000 {
+            continue;
+        }
         let slot = (base + offset) as u32;
         let mut was_delta = false;
         let mut was_compressed = false;
         let result = match cfg.protocol {
+            Protocol::Compact if session.priority_enabled => {
+                if !session.flow.try_snapshot(now) {
+                    continue;
+                }
+                match build_priority(cfg, frame, session, slot, server_ms, &mut candidates) {
+                    Some(pframe) => {
+                        pframe.encode_into(&mut plain);
+                        let body = std::mem::take(&mut plain);
+                        let result = send_payload(session, sock, &body, now);
+                        plain = body;
+                        if result.is_ok() {
+                            prioritized += 1;
+                        }
+                        result
+                    }
+                    None => continue,
+                }
+            }
             Protocol::Compact => {
                 // Gate before building and encrypting. A pacer skip must not
                 // pay the full snapshot cost; that cost is visible in tick.
@@ -2305,7 +2556,90 @@ fn send_chunk(
             Err(_) => errors += 1,
         }
     }
-    (sent, bytes, errors, deltas, compressed)
+    (sent, bytes, errors, deltas, compressed, prioritized)
+}
+
+/// Plan and build one prioritized snapshot for a session. Runs on the sender
+/// thread that owns the session for this pass.
+fn build_priority(
+    cfg: &ServerConfig,
+    frame: &crate::world::Frame,
+    session: &mut Session,
+    slot: u32,
+    server_ms: u64,
+    candidates: &mut Vec<crate::interest::Candidate>,
+) -> Option<proto::PFrame> {
+    let me = frame.get(slot)?;
+    let origin = me.pos;
+    let interest = &cfg.interest;
+    frame.interest_candidates(slot, origin, interest.radius_m, candidates);
+    let viewer = session
+        .interest
+        .get_or_insert_with(|| Box::new(crate::interest::ViewerState::new()));
+    let acked = session.snapshot_acked.then_some(session.snapshot_ack_tick);
+    let nack = std::mem::take(&mut session.force_keyframe);
+    let tick = frame.tick as u32;
+    let plan = viewer.plan(
+        interest,
+        tick,
+        candidates,
+        &|id| frame.member_now(origin, id),
+        &frame.renames,
+        acked,
+        nack,
+    );
+    let decimetres = interest.decimetres();
+    let unit = if decimetres { 10.0 } else { 100.0 };
+    let quantize = |metres: f32| -> i16 {
+        let value = (metres * unit).round();
+        value.clamp(i16::MIN as f32, i16::MAX as f32) as i16
+    };
+    let mut pframe = proto::PFrame {
+        tick,
+        server_ms,
+        base_tick: plan.base_tick,
+        flags: if plan.keyframe {
+            proto::PFRAME_KEYFRAME
+        } else {
+            0
+        } | if decimetres {
+            proto::PFRAME_DECIMETRES
+        } else {
+            0
+        },
+        self_pos: origin,
+        renamed: plan
+            .renamed
+            .iter()
+            .map(|(from, to)| (*from as u16, *to as u16))
+            .collect(),
+        removed: plan.removed.iter().map(|id| *id as u16).collect(),
+        updates: Vec::with_capacity(plan.updates.len()),
+    };
+    for id in &plan.updates {
+        let Some(entity) = frame.entity(*id) else {
+            continue;
+        };
+        let moving = crate::world::speed(entity.vel) > 0.25;
+        pframe.updates.push(proto::PEntity {
+            id: *id as u16,
+            rel: [
+                quantize(entity.pos[0] - origin[0]),
+                quantize(entity.pos[1] - origin[1]),
+                quantize(entity.pos[2] - origin[2]),
+            ],
+            yaw: proto::quantize_yaw(entity.yaw),
+            flags: crate::world::gait(entity.flags),
+            vel: moving.then(|| {
+                [
+                    proto::quantize_vel(entity.vel[0]),
+                    proto::quantize_vel(entity.vel[1]),
+                    proto::quantize_vel(entity.vel[2]),
+                ]
+            }),
+        });
+    }
+    Some(pframe)
 }
 
 /// Send one application message, splitting it into unreliable fragments when

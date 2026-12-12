@@ -24,6 +24,17 @@ pub const MAX_SPEED_MPS: f32 = 300.0;
 /// Sanity bound for map coordinates. The 2 km interest grid clamps its cells,
 /// but the title map is larger; far positions still pass validation.
 pub const MAX_COORD_M: f32 = 100_000.0;
+/// First wire id of a ghost: another shard's entity shown here read-only.
+pub const GHOST_BASE: u32 = SLOT_COUNT as u32;
+/// Last usable wire id (15 bits).
+pub const MAX_ENTITY_ID: u32 = 0x7fff;
+/// How long an id change (handoff) is announced to viewers as a rename.
+pub const ALIAS_TTL_MS: u64 = 3_000;
+/// Velocity is measured over at least this window. Two inputs that the
+/// server reads in the same loop pass are a few microseconds apart; a speed
+/// from that interval is noise (thousands of m/s) and would make every
+/// viewer's extrapolation jump.
+pub const VEL_WINDOW_MS: u64 = 80;
 
 /// Why the world validator rejected a player input. The server reports the
 /// count for each reason so a small violation count can be explained.
@@ -94,6 +105,14 @@ pub struct World {
     players: Vec<Option<PlayerView>>,
     active: Vec<u32>,
     grid: Vec<Vec<u32>>,
+    /// Read-only copies of other shards' entities near this shard's border,
+    /// keyed by their ghost id (`GHOST_BASE..=MAX_ENTITY_ID`).
+    ghosts: Vec<(u32, PlayerView)>,
+    /// Old id -> (new id, expiry). An entity whose id changed (a ghost that
+    /// became a local player, or the reverse) is renamed for viewers.
+    aliases: std::collections::HashMap<u32, (u32, u64)>,
+    /// Per slot: the position and time the current velocity is measured from.
+    vel_anchor: Vec<Option<([f32; 3], u64)>>,
 }
 
 impl Default for World {
@@ -113,11 +132,62 @@ impl World {
             grid: (0..GRID_DIM * GRID_DIM)
                 .map(|_| Vec::with_capacity(16))
                 .collect(),
+            ghosts: Vec::new(),
+            aliases: std::collections::HashMap::new(),
+            vel_anchor: vec![None; SLOT_COUNT],
         }
     }
 
     pub fn active(&self) -> &[u32] {
         &self.active
+    }
+
+    /// Replace the ghost set (the shard link owns the ghost table).
+    pub fn set_ghosts(&mut self, ghosts: Vec<(u32, PlayerView)>) {
+        self.ghosts = ghosts;
+    }
+
+    pub fn ghost_count(&self) -> usize {
+        self.ghosts.len()
+    }
+
+    /// Announce that `from` is now `to` (for `ALIAS_TTL_MS`).
+    pub fn alias(&mut self, from: u32, to: u32, now_ms: u64) {
+        self.aliases.insert(from, (to, now_ms + ALIAS_TTL_MS));
+    }
+
+    pub fn prune_aliases(&mut self, now_ms: u64) {
+        self.aliases.retain(|_, (_, expires)| *expires > now_ms);
+    }
+
+    /// Insert or replace a player at a slot with a full state (a handoff
+    /// import, or a transferred client claiming its player).
+    pub fn place(&mut self, slot: u32, mut view: PlayerView, now_ms: u64) -> bool {
+        let index = slot as usize;
+        if index >= SLOT_COUNT {
+            return false;
+        }
+        view.slot = slot;
+        view.last_input_ms = now_ms;
+        view.input_seq = 0;
+        if self.players[index].is_none() {
+            self.active.push(slot);
+        }
+        self.vel_anchor[index] = Some((view.pos, now_ms));
+        self.players[index] = Some(view);
+        true
+    }
+
+    /// Remove a player and return its last state.
+    pub fn take(&mut self, slot: u32) -> Option<PlayerView> {
+        let taken = self.players.get_mut(slot as usize).and_then(|p| p.take());
+        if taken.is_some() {
+            self.active.retain(|s| *s != slot);
+        }
+        if let Some(anchor) = self.vel_anchor.get_mut(slot as usize) {
+            *anchor = None;
+        }
+        taken
     }
 
     pub fn get(&self, slot: u32) -> Option<&PlayerView> {
@@ -128,7 +198,7 @@ impl World {
         self.active.len()
     }
 
-    fn player_mut(&mut self, slot: u32) -> Option<&mut PlayerView> {
+    pub fn player_mut(&mut self, slot: u32) -> Option<&mut PlayerView> {
         self.players.get_mut(slot as usize).and_then(|p| p.as_mut())
     }
 
@@ -209,7 +279,27 @@ impl World {
                     return Err(InputRejection::ImpossibleMove);
                 }
             }
-            prev.vel = [dx / dt, dy / dt, dz / dt];
+            // Velocity over a window of at least VEL_WINDOW_MS, never above
+            // the speed limit: the raw per-input delta is unusable when two
+            // inputs arrive back to back.
+            let anchor = self.vel_anchor[slot_usize].get_or_insert((prev.pos, prev.last_input_ms));
+            let span = now_ms.saturating_sub(anchor.1);
+            if span >= VEL_WINDOW_MS {
+                let secs = span as f32 / 1000.0;
+                let mut vel = [
+                    (input.x - anchor.0[0]) / secs,
+                    (input.y - anchor.0[1]) / secs,
+                    (input.z - anchor.0[2]) / secs,
+                ];
+                let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+                if speed > MAX_SPEED_MPS {
+                    let k = MAX_SPEED_MPS / speed;
+                    vel = [vel[0] * k, vel[1] * k, vel[2] * k];
+                }
+                prev.vel = vel;
+                *anchor = ([input.x, input.y, input.z], now_ms);
+            }
+            let _ = dt;
             prev.pos = [input.x, input.y, input.z];
             prev.yaw = input.yaw;
             prev.pitch = input.pitch;
@@ -239,6 +329,7 @@ impl World {
             return Ok(());
         }
         self.active.push(slot);
+        self.vel_anchor[slot_usize] = Some(([input.x, input.y, input.z], now_ms));
         self.players[slot_usize] = Some(PlayerView {
             slot,
             name: name.to_string(),
@@ -265,6 +356,9 @@ impl World {
             if p.take().is_some() {
                 self.active.retain(|s| *s != slot);
             }
+        }
+        if let Some(anchor) = self.vel_anchor.get_mut(slot as usize) {
+            *anchor = None;
         }
     }
 
@@ -503,6 +597,10 @@ impl World {
             let (cx, cz) = cell_of(p.pos[0], p.pos[2]);
             self.grid[cz * GRID_DIM + cx].push(*slot);
         }
+        for (id, ghost) in &self.ghosts {
+            let (cx, cz) = cell_of(ghost.pos[0], ghost.pos[2]);
+            self.grid[cz * GRID_DIM + cx].push(*id);
+        }
     }
 
     /// Immutable copy for the sender threads. The packet thread keeps the
@@ -515,6 +613,19 @@ impl World {
             active: self.active.clone(),
             grid: self.grid.clone(),
             vehicles: self.vehicles.all_snapshots(now_ms),
+            ghost_index: self
+                .ghosts
+                .iter()
+                .enumerate()
+                .map(|(index, (id, _))| (*id, index))
+                .collect(),
+            ghosts: self.ghosts.iter().map(|(_, view)| view.clone()).collect(),
+            renames: self
+                .aliases
+                .iter()
+                .filter(|(_, (_, expires))| *expires > now_ms)
+                .map(|(from, (to, _))| (*from, *to))
+                .collect(),
         }
     }
 
@@ -563,6 +674,10 @@ pub struct Frame {
     active: Vec<u32>,
     grid: Vec<Vec<u32>>,
     vehicles: Vec<VehicleSnapshot>,
+    ghosts: Vec<PlayerView>,
+    ghost_index: std::collections::HashMap<u32, usize>,
+    /// Old id -> new id, for prioritized snapshots.
+    pub renames: std::collections::HashMap<u32, u32>,
 }
 
 impl Frame {
@@ -572,6 +687,69 @@ impl Frame {
 
     pub fn get(&self, slot: u32) -> Option<&PlayerView> {
         self.players.get(slot as usize).and_then(|p| p.as_ref())
+    }
+
+    /// A local player or a ghost, by wire id.
+    pub fn entity(&self, id: u32) -> Option<&PlayerView> {
+        if id < GHOST_BASE {
+            self.get(id)
+        } else {
+            self.ghost_index.get(&id).map(|index| &self.ghosts[*index])
+        }
+    }
+
+    /// Interest candidates around `origin` within `radius_m` (horizontal),
+    /// local players and ghosts, the viewer excluded.
+    pub fn interest_candidates(
+        &self,
+        viewer: u32,
+        origin: [f32; 3],
+        radius_m: f32,
+        out: &mut Vec<crate::interest::Candidate>,
+    ) {
+        out.clear();
+        let r2 = radius_m * radius_m;
+        let reach = (radius_m / CELL_M).ceil() as i32 + 1;
+        let (cx, cz) = cell_of(origin[0], origin[2]);
+        for gz in (cz as i32 - reach)..=(cz as i32 + reach) {
+            if gz < 0 || gz >= GRID_DIM as i32 {
+                continue;
+            }
+            for gx in (cx as i32 - reach)..=(cx as i32 + reach) {
+                if gx < 0 || gx >= GRID_DIM as i32 {
+                    continue;
+                }
+                for id in &self.grid[gz as usize * GRID_DIM + gx as usize] {
+                    if *id == viewer {
+                        continue;
+                    }
+                    let Some(p) = self.entity(*id) else { continue };
+                    let dx = p.pos[0] - origin[0];
+                    let dz = p.pos[2] - origin[2];
+                    let dist_sq = dx * dx + dz * dz;
+                    if dist_sq > r2 {
+                        continue;
+                    }
+                    out.push(crate::interest::Candidate {
+                        id: *id,
+                        dist_sq,
+                        speed_mps: speed(p.vel),
+                    });
+                }
+            }
+        }
+    }
+
+    /// The planner's view of one member.
+    pub fn member_now(&self, origin: [f32; 3], id: u32) -> Option<crate::interest::Candidate> {
+        let p = self.entity(id)?;
+        let dx = p.pos[0] - origin[0];
+        let dz = p.pos[2] - origin[2];
+        Some(crate::interest::Candidate {
+            id,
+            dist_sq: dx * dx + dz * dz,
+            speed_mps: speed(p.vel),
+        })
     }
 
     pub fn snapshot_into(
@@ -624,7 +802,7 @@ impl Frame {
                     if *other == slot {
                         continue;
                     }
-                    let Some(p) = self.players[*other as usize].as_ref() else {
+                    let Some(p) = self.players.get(*other as usize).and_then(|p| p.as_ref()) else {
                         continue;
                     };
                     let dx = p.pos[0] - me.pos[0];
@@ -727,7 +905,7 @@ fn snapshot_from(
                 if *other == slot {
                     continue;
                 }
-                let Some(p) = players[*other as usize].as_ref() else {
+                let Some(p) = players.get(*other as usize).and_then(|p| p.as_ref()) else {
                     continue;
                 };
                 let dx = p.pos[0] - me.pos[0];
@@ -761,6 +939,15 @@ fn snapshot_from(
     true
 }
 
+pub fn speed(vel: [f32; 3]) -> f32 {
+    let s = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+    if s.is_finite() {
+        s
+    } else {
+        0.0
+    }
+}
+
 fn nearby_from<'a>(
     players: &'a [Option<PlayerView>],
     grid: &[Vec<u32>],
@@ -771,10 +958,12 @@ fn nearby_from<'a>(
     let Some(me) = players.get(slot as usize).and_then(|p| p.as_ref()) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(cap.min(64));
+    // Nearest first. In a crowd the grid holds far more players than the
+    // cap; taking the first ones in grid order would favour one corner.
+    let mut near: Vec<(f32, &'a PlayerView)> = Vec::with_capacity(cap.min(64));
     let reach = (radius_m / CELL_M).ceil() as i32 + 1;
     let (cx, cz) = cell_of(me.pos[0], me.pos[2]);
-    'outer: for gz in (cz as i32 - reach)..=(cz as i32 + reach) {
+    for gz in (cz as i32 - reach)..=(cz as i32 + reach) {
         if gz < 0 || gz >= GRID_DIM as i32 {
             continue;
         }
@@ -786,22 +975,29 @@ fn nearby_from<'a>(
                 if *other == slot {
                     continue;
                 }
-                let Some(p) = players[*other as usize].as_ref() else {
+                let Some(p) = players.get(*other as usize).and_then(|p| p.as_ref()) else {
                     continue;
                 };
                 let dx = p.pos[0] - me.pos[0];
                 let dz = p.pos[2] - me.pos[2];
-                if dx * dx + dz * dz > radius_m * radius_m {
+                let d2 = dx * dx + dz * dz;
+                if d2 > radius_m * radius_m {
                     continue;
                 }
-                out.push(p);
-                if out.len() >= cap {
-                    break 'outer;
-                }
+                near.push((d2, p));
             }
         }
     }
-    out
+    let cap = cap.max(1);
+    let order = |a: &(f32, &PlayerView), b: &(f32, &PlayerView)| {
+        a.0.total_cmp(&b.0).then(a.1.slot.cmp(&b.1.slot))
+    };
+    if near.len() > cap {
+        near.select_nth_unstable_by(cap - 1, order);
+        near.truncate(cap);
+    }
+    near.sort_by(order);
+    near.into_iter().map(|(_, p)| p).collect()
 }
 
 fn cell_of(x: f32, z: f32) -> (usize, usize) {
@@ -835,6 +1031,29 @@ pub fn gait(flags: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn velocity_ignores_back_to_back_inputs() {
+        let mut world = World::new();
+        let input = |seq: u32, x: f32| crate::proto::Input {
+            seq,
+            x,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 1,
+        };
+        assert!(world.set_input(1, "v", &input(1, 0.0), 1_000));
+        // Ten inputs 100 ms apart at 10 m/s, each followed by a duplicate-time one.
+        for i in 1..=10u32 {
+            let t = 1_000 + i as u64 * 100;
+            assert!(world.set_input(1, "v", &input(i * 2, i as f32), t));
+            assert!(world.set_input(1, "v", &input(i * 2 + 1, i as f32 + 0.01), t));
+            let vx = world.get(1).unwrap().vel[0];
+            assert!((vx - 10.0).abs() < 1.5, "vel {vx} at input {i}");
+        }
+    }
 
     fn input(seq: u32, x: f32, z: f32) -> Input {
         Input {

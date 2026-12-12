@@ -281,9 +281,12 @@ impl HandoffManager {
         Ok(())
     }
 
-    /// Drop authority for an entity after the target committed.
+    /// Drop authority for an entity after the target committed. The
+    /// committed record goes too: an entity that crossed in earlier and now
+    /// leaves must be importable again when it comes back.
     pub fn release(&mut self, player_id: u64) -> Option<EntitySnapshot> {
         self.exports.remove(&player_id);
+        self.committed.remove(&player_id);
         self.held.remove(&player_id)
     }
 
@@ -425,6 +428,32 @@ mod tests {
             health: 90,
             character_hash: 0xabc,
             model: 12,
+        }
+    }
+
+    #[test]
+    fn an_entity_can_cross_back_and_forth() {
+        let (secret_a, public_a) = keypair();
+        let (secret_b, public_b) = (secret_a, public_a);
+        let mut a = HandoffManager::new(ShardId(1));
+        let mut b = HandoffManager::new(ShardId(2));
+        let mover = entity(77);
+        a.hold(mover.clone()).unwrap();
+        for round in 0..3 {
+            let (ticket, _) = a
+                .prepare_export(mover.clone(), ShardId(2), &secret_a, 30, NOW)
+                .unwrap();
+            b.accept_import(ticket, &public_a, NOW).unwrap();
+            b.commit(77).unwrap();
+            a.release(77);
+            assert!(b.holds(77) && !a.holds(77), "round {round} A->B");
+            let (ticket, _) = b
+                .prepare_export(mover.clone(), ShardId(1), &secret_b, 30, NOW)
+                .unwrap();
+            a.accept_import(ticket, &public_b, NOW).unwrap();
+            a.commit(77).unwrap();
+            b.release(77);
+            assert!(a.holds(77) && !b.holds(77), "round {round} B->A");
         }
     }
 

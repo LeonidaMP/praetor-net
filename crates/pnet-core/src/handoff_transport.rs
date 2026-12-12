@@ -17,6 +17,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,17 @@ pub enum HandoffRequest {
         entity: EntitySnapshot,
         ttl_secs: u64,
     },
+    /// Shard mesh: commit a staged import and give the target the transfer
+    /// secret the client will claim its player with, and the ids of the
+    /// edge events already applied to the entity (they travel with it, so
+    /// the target never applies one twice).
+    CommitTransfer {
+        player_id: u64,
+        secret: [u8; 32],
+        recent_events: Vec<u64>,
+    },
+    /// Shard mesh: a causal edge event for this shard.
+    Edge(crate::shard::EdgeEvent),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +81,8 @@ pub enum HandoffReply {
         entity: EntitySnapshot,
     },
     Error(String),
+    CommittedTransfer(EntitySnapshot),
+    EdgeAccepted,
 }
 
 /// Called on the target after a commit succeeds. A game shard uses this to
@@ -384,8 +398,242 @@ fn handle_connection(
                     HandoffReply::Error("no handoff signing key configured".into())
                 }
             }
+            HandoffRequest::CommitTransfer { .. } | HandoffRequest::Edge(_) => {
+                HandoffReply::Error("this listener does not run the shard mesh".into())
+            }
         };
         send_value(&mut stream, &reply)?;
+    }
+}
+
+/// Called by the shard mesh listener: a committed import (with its transfer
+/// secret and event log) and an accepted edge event.
+pub struct MeshHooks {
+    pub on_commit: Box<dyn Fn(EntitySnapshot, [u8; 32], Vec<u64>) + Send + Sync>,
+    pub on_edge: Box<dyn Fn(crate::shard::EdgeEvent) + Send + Sync>,
+}
+
+/// Concurrent control listener for the shard mesh: one thread per connection
+/// and the manager behind a mutex that is never held across network I/O, so
+/// two shards exporting to each other at the same moment do not deadlock.
+pub fn serve_mesh(
+    listener: TcpListener,
+    manager: Arc<Mutex<HandoffManager>>,
+    trusted: Vec<(ShardId, [u8; 32])>,
+    hooks: Arc<MeshHooks>,
+) -> std::thread::JoinHandle<()> {
+    let trusted = Arc::new(trusted);
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::Builder::new()
+        .name("pnet-mesh-control".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let stream = match incoming {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::warn!("mesh accept failed: {error}");
+                        continue;
+                    }
+                };
+                if active.load(std::sync::atomic::Ordering::Relaxed) >= 128 {
+                    tracing::warn!("mesh control: 128 connections busy, refusing one");
+                    continue;
+                }
+                active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let manager = manager.clone();
+                let trusted = trusted.clone();
+                let hooks = hooks.clone();
+                let active = active.clone();
+                let _ = std::thread::Builder::new()
+                    .name("pnet-mesh-conn".into())
+                    .spawn(move || {
+                        if let Err(error) = mesh_connection(stream, &manager, &trusted, &hooks) {
+                            tracing::debug!("mesh connection ended: {error}");
+                        }
+                        active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+            }
+        })
+        .expect("spawn mesh listener")
+}
+
+fn lock(manager: &Mutex<HandoffManager>) -> std::sync::MutexGuard<'_, HandoffManager> {
+    manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn mesh_connection(
+    mut stream: TcpStream,
+    manager: &Mutex<HandoffManager>,
+    trusted: &[(ShardId, [u8; 32])],
+    hooks: &MeshHooks,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_nodelay(true)?;
+    let mut staged: Option<u64> = None;
+    loop {
+        let Some(bytes) = read_frame(&mut stream)? else {
+            return Ok(());
+        };
+        let request: HandoffRequest = bincode::deserialize(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let reply = match request {
+            HandoffRequest::Import(ticket) => {
+                let source = trusted
+                    .iter()
+                    .find(|(shard, _)| *shard == ticket.source)
+                    .map(|(_, public)| *public);
+                match source {
+                    Some(public) => {
+                        let mut manager = lock(manager);
+                        manager.prune_expired(now_secs());
+                        match manager.accept_import(ticket, &public, now_secs()) {
+                            Ok(entity) => {
+                                staged = Some(entity.player_id);
+                                HandoffReply::Staged(entity)
+                            }
+                            Err(error) => HandoffReply::Error(error.to_string()),
+                        }
+                    }
+                    None => HandoffReply::Error("untrusted source shard".into()),
+                }
+            }
+            HandoffRequest::CommitTransfer {
+                player_id,
+                secret,
+                recent_events,
+            } => {
+                if staged != Some(player_id) {
+                    HandoffReply::Error("commit without a staged import".into())
+                } else {
+                    let committed = lock(manager).commit(player_id);
+                    match committed {
+                        Ok(entity) => {
+                            staged = None;
+                            (hooks.on_commit)(entity.clone(), secret, recent_events);
+                            HandoffReply::CommittedTransfer(entity)
+                        }
+                        Err(error) => HandoffReply::Error(error.to_string()),
+                    }
+                }
+            }
+            HandoffRequest::Abort { player_id } => {
+                lock(manager).abort(player_id);
+                staged = None;
+                HandoffReply::Aborted
+            }
+            HandoffRequest::Status { player_id } => {
+                let manager = lock(manager);
+                HandoffReply::Status {
+                    held: manager.holds(player_id),
+                    pending: manager.is_pending(player_id),
+                    committed: manager.is_committed(player_id),
+                    exporting: manager.is_exporting(player_id),
+                }
+            }
+            HandoffRequest::Edge(event) => {
+                (hooks.on_edge)(event);
+                HandoffReply::EdgeAccepted
+            }
+            HandoffRequest::Hold(_)
+            | HandoffRequest::Commit { .. }
+            | HandoffRequest::Export { .. } => {
+                HandoffReply::Error("not served on the shard mesh".into())
+            }
+        };
+        send_value(&mut stream, &reply)?;
+    }
+}
+
+/// Two-phase export over the mesh, without holding the manager across I/O.
+/// Before the commit the source keeps authority and aborts both sides on any
+/// failure; after a lost commit reply a status query decides.
+pub fn export_transfer(
+    manager: &Mutex<HandoffManager>,
+    signing_key: &[u8; 32],
+    target: ShardId,
+    target_addr: SocketAddr,
+    entity: EntitySnapshot,
+    secret: [u8; 32],
+    recent_events: Vec<u64>,
+    ttl_secs: u64,
+) -> Result<ExportOutcome, String> {
+    let player_id = entity.player_id;
+    let (ticket, _guard) = lock(manager)
+        .prepare_export(entity.clone(), target, signing_key, ttl_secs, now_secs())
+        .map_err(|error| error.to_string())?;
+    let fail = |error: String, remote: bool| -> Result<ExportOutcome, String> {
+        if remote {
+            abort_remote(target_addr, player_id);
+        }
+        lock(manager).abort(player_id);
+        Err(error)
+    };
+    let mut stream = match connect(target_addr) {
+        Ok(stream) => stream,
+        Err(error) => return fail(error, false),
+    };
+    if let Err(error) = send_value(&mut stream, &HandoffRequest::Import(ticket)) {
+        return fail(format!("send import: {error}"), true);
+    }
+    match read_reply(&mut stream) {
+        Ok(HandoffReply::Staged(_)) => {}
+        Ok(HandoffReply::Error(error)) => return fail(format!("import refused: {error}"), true),
+        Ok(other) => return fail(format!("unexpected import reply: {other:?}"), true),
+        Err(error) => return fail(error, true),
+    }
+    let commit = HandoffRequest::CommitTransfer {
+        player_id,
+        secret,
+        recent_events,
+    };
+    let committed = match send_value(&mut stream, &commit) {
+        Ok(()) => read_reply(&mut stream),
+        Err(error) => Err(format!("send commit: {error}")),
+    };
+    match committed {
+        Ok(HandoffReply::CommittedTransfer(_)) => {
+            lock(manager).release(player_id);
+            Ok(ExportOutcome {
+                released: true,
+                target_held: true,
+                entity,
+            })
+        }
+        other => {
+            let error = match other {
+                Ok(HandoffReply::Error(error)) => error,
+                Ok(reply) => format!("unexpected commit reply: {reply:?}"),
+                Err(error) => error,
+            };
+            match target_holds(target_addr, player_id) {
+                Some(true) => {
+                    lock(manager).release(player_id);
+                    Ok(ExportOutcome {
+                        released: true,
+                        target_held: true,
+                        entity,
+                    })
+                }
+                Some(false) => fail(error, true),
+                None => {
+                    // Unknown: keep authority here; the target's staged import
+                    // expires with the ticket.
+                    lock(manager).abort(player_id);
+                    Err(format!("{error}; target status unknown"))
+                }
+            }
+        }
+    }
+}
+
+/// Deliver one edge event to a shard's mesh listener.
+pub fn send_edge(addr: SocketAddr, event: &crate::shard::EdgeEvent) -> Result<(), String> {
+    match request(addr, &HandoffRequest::Edge(event.clone()))? {
+        HandoffReply::EdgeAccepted => Ok(()),
+        other => Err(format!("edge not accepted: {other:?}")),
     }
 }
 

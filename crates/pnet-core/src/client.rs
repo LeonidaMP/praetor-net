@@ -14,9 +14,13 @@ use crate::crypto::{self, ClientHandshake};
 use crate::packet::{
     RxKey, TxKey, HDR, TYPE_DATA, TYPE_PATH_CHALLENGE, TYPE_PATH_RESPONSE, TYPE_REL, TYPE_REL_ACK,
 };
-use crate::proto::{self, DeltaSnapshot, Input, Snapshot, Welcome};
+use crate::proto::{self, DeltaSnapshot, Input, PFrame, Snapshot, Welcome};
 use crate::proto8;
-use crate::session::{decode_rel_ack, encode_rel_ack, ReliableRx, ReliableTx, SNAPSHOT_HISTORY};
+use crate::session::{
+    decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, ReliableRx, ReliableTx,
+    SNAPSHOT_HISTORY,
+};
+use crate::view::{Applied, RemoteView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -52,6 +56,11 @@ pub enum ClientEvent {
     },
     Rtt(u32),
     Failed(String),
+    /// The server moved this player's authority to another shard. Connect
+    /// there and call [`Client::claim`] with these values.
+    Transfer(crate::shard::Transfer),
+    /// The answer to a claim: 0 claimed, 1 unknown or expired, 2 bad secret.
+    Claimed(u8),
 }
 
 pub struct Client {
@@ -94,6 +103,18 @@ pub struct Client {
     pub path_responses: u64,
     /// Delta frames that could not be applied; each sends one NACK.
     pub snapshot_nacks: u64,
+    /// Ask for prioritized snapshots (interest-managed, LOD, smoothing).
+    pub priority: bool,
+    /// The rebuilt remote view when `priority` is on.
+    pub view: RemoteView,
+    /// Prioritized frames applied.
+    pub pframes: u64,
+    /// The last transfer order from the server, if any.
+    pub transfer: Option<crate::shard::Transfer>,
+    /// A claim is in flight: inputs wait for its answer so the server never
+    /// creates a second player for this session.
+    pub claim_pending: bool,
+    pub claim_status: Option<u8>,
 
     tx: Option<TxKey>,
     rx: Option<RxKey>,
@@ -207,6 +228,12 @@ impl Client {
             wan_delayed: 0,
             path_responses: 0,
             snapshot_nacks: 0,
+            priority: false,
+            view: RemoteView::default(),
+            pframes: 0,
+            transfer: None,
+            claim_pending: false,
+            claim_status: None,
             tx: None,
             rx: None,
             handshake: Some(hs),
@@ -229,6 +256,23 @@ impl Client {
         };
         client.send_init()?;
         Ok(client)
+    }
+
+    /// Declare prioritized-snapshot support on every input. The server uses
+    /// it only when it runs with prioritized snapshots enabled.
+    pub fn set_priority(&mut self, on: bool) {
+        self.priority = on;
+    }
+
+    /// Claim a transferred player on this (new) shard. Inputs wait until the
+    /// server answers with [`ClientEvent::Claimed`].
+    pub fn claim(&mut self, player_id: u64, secret: &[u8; 32]) {
+        let mut body = Vec::with_capacity(40);
+        body.extend_from_slice(&player_id.to_le_bytes());
+        body.extend_from_slice(secret);
+        self.claim_pending = true;
+        self.claim_status = None;
+        self.send_reliable(proto::KIND_CLAIM, &body, self.last_tick_ms);
     }
 
     pub fn label(&self) -> &str {
@@ -491,6 +535,10 @@ impl Client {
                     self.reliable_in += ready.len() as u64;
                     let ack = encode_rel_ack(self.rel_rx.ack());
                     let _ = self.send_plain(TYPE_REL_ACK, &ack);
+                    if let Some((next, bits)) = self.rel_rx.sack() {
+                        let sack = encode_rel_sack(next, bits);
+                        let _ = self.send_plain(TYPE_REL_ACK, &sack);
+                    }
                     for (kind, data) in ready {
                         events.push(ClientEvent::Reliable(kind));
                         self.handle_reliable(kind, &data, now_ms, events);
@@ -500,6 +548,8 @@ impl Client {
             TYPE_REL_ACK => {
                 if let Some(ack) = decode_rel_ack(body) {
                     self.rel_tx.ack(ack);
+                } else if let Some((next, bits)) = decode_rel_sack(body) {
+                    self.rel_tx.sack(next, bits);
                 }
             }
             TYPE_PATH_CHALLENGE => {
@@ -526,6 +576,20 @@ impl Client {
             data: body.to_vec(),
         });
         if kind == proto::KIND_APP8 {
+            return;
+        }
+        if kind == proto::KIND_TRANSFER {
+            if let Some(transfer) = crate::shard::decode_transfer(body) {
+                self.transfer = Some(transfer.clone());
+                events.push(ClientEvent::Transfer(transfer));
+            }
+            return;
+        }
+        if kind == proto::KIND_CLAIM {
+            let status = body.first().copied().unwrap_or(1);
+            self.claim_pending = false;
+            self.claim_status = Some(status);
+            events.push(ClientEvent::Claimed(status));
             return;
         }
         if kind == proto::KIND_WELCOME8 {
@@ -572,6 +636,24 @@ impl Client {
                     }
                 }
             }
+            proto::KIND_SNAPSHOT_P => match PFrame::decode(body) {
+                Ok(frame) => match self.view.apply(&frame) {
+                    Applied::Ok => {
+                        self.pframes += 1;
+                        let snapshot = Snapshot {
+                            tick: frame.tick,
+                            server_ms: frame.server_ms,
+                            self_pos: frame.self_pos,
+                            entities: Vec::new(),
+                        };
+                        self.accept_snapshot(snapshot, events);
+                        self.peers_seen = self.view.members() as u32;
+                    }
+                    Applied::Old => {}
+                    Applied::NeedKeyframe => self.request_keyframe(),
+                },
+                Err(_) => self.request_keyframe(),
+            },
             proto::KIND_SNAPSHOT_DELTA => match DeltaSnapshot::decode(body) {
                 Ok(delta) => self.apply_delta(&delta, events),
                 Err(_) => self.request_keyframe(),
@@ -644,6 +726,7 @@ impl Client {
     fn reset_snapshot_state(&mut self) {
         self.last_snapshot = None;
         self.snapshot_history.clear();
+        self.view.reset();
     }
 
     fn accept_snapshot(&mut self, snapshot: Snapshot, events: &mut Vec<ClientEvent>) {
@@ -839,13 +922,16 @@ impl Client {
     /// Send one input sample. Compact mode uses the 29-byte record;
     /// game protocol mode uses the real `ClientMessage::Player` bincode.
     pub fn send_input(&mut self, input: &Input) {
-        if !self.welcomed {
+        if !self.welcomed || self.claim_pending {
             return;
         }
         // Declare the optional snapshot features on every input. The server
         // enables them per session only when it sees this bit.
         let mut input = *input;
         input.flags |= proto::FLAG_DELTA_CAPABLE | proto::FLAG_COMPRESS_CAPABLE;
+        if self.priority {
+            input.flags |= proto::FLAG_PRIORITY_CAPABLE;
+        }
         let plain = match self.protocol {
             Protocol::Compact => input.encode(),
             Protocol::Game => {

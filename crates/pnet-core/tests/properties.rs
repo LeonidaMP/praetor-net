@@ -8,8 +8,11 @@ use pnet_core::crypto;
 use pnet_core::join;
 use pnet_core::packet::{Header, RxKey, TxKey, DIR_C2S, HDR, MAX_PLAIN, OVERHEAD, TYPE_DATA};
 use pnet_core::proto::{
-    self, decode_frag, decompress, DeltaSnapshot, Entity, Input, Reliable, Snapshot,
+    self, decode_frag, decompress, DeltaSnapshot, Entity, Input, PEntity, PFrame, Reliable,
+    Snapshot,
 };
+use pnet_core::session::{decode_rel_sack, encode_rel_sack};
+use pnet_core::shard::{decode_transfer, transfer_body, PeerInfo};
 
 const ROUNDS: usize = 200;
 
@@ -291,6 +294,119 @@ fn corrupted_valid_frames_are_rejected_or_decoded_without_a_panic() {
         let index = rng.below(frame.len() as u32) as usize;
         frame[index] ^= 0xff;
         let _ = Reliable::decode(&frame);
+    }
+}
+
+fn pframe(rng: &mut Rng) -> PFrame {
+    let renamed = rng.below(8) as usize;
+    let removed = rng.below(8) as usize;
+    let updates = rng.below(48) as usize;
+    let wire_id = |rng: &mut Rng| rng.below(proto::MAX_WIRE_ID as u32 + 1) as u16;
+    PFrame {
+        tick: rng.next(),
+        server_ms: ((rng.next() as u64) << 32) | rng.next() as u64,
+        base_tick: rng.next(),
+        flags: rng.below(4) as u8,
+        self_pos: [rng.coord(), rng.coord(), rng.coord()],
+        renamed: (0..renamed)
+            .map(|_| (wire_id(rng), wire_id(rng)))
+            .collect(),
+        removed: (0..removed).map(|_| wire_id(rng)).collect(),
+        updates: (0..updates)
+            .map(|_| {
+                let moving = rng.below(2) == 1;
+                PEntity {
+                    id: wire_id(rng),
+                    rel: [rng.i16(), rng.i16(), rng.i16()],
+                    yaw: rng.below(36_000) as u16,
+                    flags: rng.next() as u8,
+                    vel: moving.then(|| [rng.i16(), rng.i16(), rng.i16()]),
+                }
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn prioritized_snapshots_roundtrip_and_reject_cuts_and_trailing_bytes() {
+    let mut rng = Rng::new(0x9f9f_2026);
+    for round in 0..ROUNDS {
+        let frame = pframe(&mut rng);
+        let bytes = frame.encode();
+        let decoded = PFrame::decode(&bytes).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        assert_eq!(decoded, frame, "round {round}");
+        // Exact counts: every cut is rejected, and so is a trailing byte.
+        let cut = rng.below(bytes.len() as u32) as usize;
+        assert!(PFrame::decode(&bytes[..cut]).is_err(), "round {round} cut {cut}");
+        let mut longer = bytes.clone();
+        longer.push(rng.next() as u8);
+        assert!(PFrame::decode(&longer).is_err(), "round {round}");
+        // A flipped bit decodes to something or is rejected, never panics.
+        let mut flipped = bytes;
+        let index = rng.below(flipped.len() as u32) as usize;
+        flipped[index] ^= 1 << rng.below(8);
+        let _ = PFrame::decode(&flipped);
+    }
+}
+
+#[test]
+fn selective_acks_and_transfer_orders_roundtrip_and_reject_cuts() {
+    let mut rng = Rng::new(0x5ac4_0021);
+    for round in 0..ROUNDS {
+        let next = rng.next();
+        let bits = ((rng.next() as u64) << 32) | rng.next() as u64;
+        let sack = encode_rel_sack(next, bits);
+        assert_eq!(decode_rel_sack(&sack), Some((next, bits)), "round {round}");
+        let cut = rng.below(sack.len() as u32) as usize;
+        assert_eq!(decode_rel_sack(&sack[..cut]), None, "round {round}");
+        let mut longer = sack.clone();
+        longer.push(0);
+        assert_eq!(decode_rel_sack(&longer), None, "round {round}");
+
+        let player_id = ((rng.next() as u64) << 32) | rng.next() as u64;
+        let secret: [u8; 32] = rng.bytes(32).try_into().expect("32 bytes");
+        let key: [u8; 32] = rng.bytes(32).try_into().expect("32 bytes");
+        let peer = PeerInfo {
+            id: rng.next(),
+            game: format!("shard-{}.test:{}", rng.below(1_000), rng.below(65_536)),
+            control: String::new(),
+            mesh: String::new(),
+            key_sha256: key.iter().map(|b| format!("{b:02x}")).collect(),
+        };
+        let body = transfer_body(player_id, &secret, &peer);
+        let transfer = decode_transfer(&body).unwrap_or_else(|| panic!("round {round}"));
+        assert_eq!(transfer.player_id, player_id, "round {round}");
+        assert_eq!(transfer.secret, secret, "round {round}");
+        assert_eq!(transfer.key_sha256, key, "round {round}");
+        assert_eq!(transfer.addr, peer.game, "round {round}");
+        let cut = rng.below(body.len() as u32) as usize;
+        assert!(decode_transfer(&body[..cut]).is_none(), "round {round} cut {cut}");
+        let mut longer = body.clone();
+        longer.push(b'0');
+        assert!(decode_transfer(&longer).is_none(), "round {round}");
+    }
+}
+
+#[test]
+fn arbitrary_scale_frames_never_panic_a_decoder() {
+    // Random bodies behind the right kind byte reach every branch of the
+    // prioritized snapshot parser: counts, short lists, velocities, flags.
+    let mut rng = Rng::new(0xa11_5ca1e);
+    for _round in 0..20 * ROUNDS {
+        let len = rng.below(700) as usize;
+        let mut data = rng.bytes(len);
+        if let Some(first) = data.first_mut() {
+            *first = proto::KIND_SNAPSHOT_P;
+        }
+        if data.len() > proto::PFRAME_HDR {
+            // A plausible flag byte and small counts most of the time.
+            data[17] &= 3;
+            let small = rng.below(4) as u8;
+            data[proto::PFRAME_HDR] = small;
+        }
+        let _ = PFrame::decode(&data);
+        let _ = decode_rel_sack(&data);
+        let _ = decode_transfer(&data);
     }
 }
 
