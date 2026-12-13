@@ -1,7 +1,7 @@
 //! MariaDB/MySQL character store.
 //!
 //! The server keeps `progression.json` as a timestamped backup. When
-//! `--database-url` (or `LEONIDAMP_DATABASE_URL`) is set, characters live in
+//! `--database-url` (or `PRAETOR_DATABASE_URL`) is set, characters live in
 //! MariaDB. The schema is created on startup; a server with no database keeps
 //! using the JSON file exactly as before.
 //!
@@ -571,17 +571,17 @@ mod tests {
 
     #[test]
     fn database_url_is_redacted_for_logs() {
-        let redacted = redact_url("mysql://leonidamp:sup3r-secret@127.0.0.1:3306/leonidamp");
-        assert_eq!(redacted, "mysql://leonidamp:***@127.0.0.1:3306/leonidamp");
+        let redacted = redact_url("mysql://praetor:sup3r-secret@127.0.0.1:3306/praetor");
+        assert_eq!(redacted, "mysql://praetor:***@127.0.0.1:3306/praetor");
         assert!(!redacted.contains("sup3r-secret"));
         assert_eq!(redact_url("not a url"), "database");
     }
 
     /// Real MariaDB round trip. Skipped unless a test database URL is set:
-    /// `LEONIDAMP_TEST_DATABASE_URL=mysql://user:pass@127.0.0.1:3306/leonidamp_test`.
+    /// `PRAETOR_TEST_DATABASE_URL=mysql://user:pass@127.0.0.1:3306/praetor_test`.
     #[test]
     fn roundtrip_with_test_database() {
-        let Ok(url) = std::env::var("LEONIDAMP_TEST_DATABASE_URL") else {
+        let Ok(url) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
             return;
         };
         let database = Database::connect(&url).expect("connect test database");

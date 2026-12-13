@@ -349,7 +349,7 @@ fn session_cache_verifies_without_a_database() {
 
 #[cfg(test)]
 fn test_database() -> Option<Database> {
-    let url = std::env::var("LEONIDAMP_TEST_DATABASE_URL").ok()?;
+    let url = std::env::var("PRAETOR_TEST_DATABASE_URL").ok()?;
     Database::connect(url.trim()).ok()
 }
 
@@ -358,7 +358,7 @@ fn test_stamp() -> u128 {
     now_ms() as u128 % 1_000_000_000
 }
 
-/// Needs a database: LEONIDAMP_TEST_DATABASE_URL. Skipped otherwise.
+/// Needs a database: PRAETOR_TEST_DATABASE_URL. Skipped otherwise.
 #[cfg(test)]
 #[test]
 fn account_owns_character_and_tokens_rotate() {

@@ -71,7 +71,7 @@ impl AdminClient {
             bail!("invalid admin path");
         }
         if self.token.is_empty() {
-            bail!("LEONIDAMP_SERVER_TOKEN is not set");
+            bail!("PRAETOR_SERVER_TOKEN is not set");
         }
 
         let address = format!("{}:{}", self.host, self.port);
@@ -263,6 +263,6 @@ mod tests {
     fn requires_a_token_before_connecting() {
         let client = AdminClient::new("http://127.0.0.1:9", "").unwrap();
         let error = client.get("/v1/health").unwrap_err().to_string();
-        assert!(error.contains("LEONIDAMP_SERVER_TOKEN"));
+        assert!(error.contains("PRAETOR_SERVER_TOKEN"));
     }
 }

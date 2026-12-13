@@ -8,13 +8,13 @@
   ssh -N -L <local>:127.0.0.1:<remote> and then runs pnet-mcp on stdio.
   The MCP client owns this process and its stdio.
 
-  Set LEONIDAMP_SERVER_TOKEN in the environment before starting the client.
+  Set PRAETOR_SERVER_TOKEN in the environment before starting the client.
   Do not put the token in a command line or in a committed config file.
 #>
 [CmdletBinding()]
 param(
     [string]$SshTarget = "root@192.34.102.143",
-    [string]$SshKey = "$HOME/.ssh/leonidamp_deploy",
+    [string]$SshKey = "$HOME/.ssh/praetor_deploy",
     [int]$LocalPort = 39012,
     [int]$RemotePort = 39002,
     [int]$MaxPlayers = 2048,
@@ -46,8 +46,8 @@ function Test-LocalPortFree {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($env:LEONIDAMP_SERVER_TOKEN)) {
-    throw "LEONIDAMP_SERVER_TOKEN is not set. Export the admin token in this process environment first."
+if ([string]::IsNullOrWhiteSpace($env:PRAETOR_SERVER_TOKEN)) {
+    throw "PRAETOR_SERVER_TOKEN is not set. Export the admin token in this process environment first."
 }
 if ($LocalPort -lt 1 -or $LocalPort -gt 65535 -or $RemotePort -lt 1 -or $RemotePort -gt 65535) {
     throw "LocalPort and RemotePort must be between 1 and 65535."

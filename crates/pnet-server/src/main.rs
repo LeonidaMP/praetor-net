@@ -1,6 +1,6 @@
 //! `pnet-server` — Praetor Net game server entry point.
 //!
-//! The `game` protocol runs the same authoritative LeonidaMP core as the legacy
+//! The `game` protocol runs the same authoritative game core as the legacy
 //! listener. Praetor carries its protocol-8 messages, so accounts, characters,
 //! moderation, anti-cheat, vehicles, NPCs and data-only mods keep their behavior.
 
@@ -45,7 +45,7 @@ mod protocol;
 #[path = "legacy/state.rs"]
 mod state;
 
-use backend::{apply_mod_vehicles, LeonidaBackend};
+use backend::{apply_mod_vehicles, PraetorBackend};
 
 #[derive(Parser)]
 #[command(
@@ -164,7 +164,7 @@ struct ServeArgs {
     port: u16,
     #[arg(long, default_value = "keys/server.key")]
     key: PathBuf,
-    /// compact (high-scale sync) or game (full LeonidaMP protocol).
+    /// compact (high-scale sync) or game (full game protocol).
     #[arg(long, default_value = "game")]
     protocol: String,
     #[arg(long, default_value_t = 2048)]
@@ -197,7 +197,7 @@ struct ServeArgs {
     /// Stop after this many seconds and write the report. 0 runs forever.
     #[arg(long, default_value_t = 0)]
     seconds: u64,
-    #[arg(long, default_value = "LeonidaMP Official")]
+    #[arg(long, default_value = "Praetor Official")]
     name: String,
     #[arg(long)]
     report: Option<PathBuf>,
@@ -217,7 +217,7 @@ struct ServeArgs {
     #[arg(long, default_value = "")]
     master_token: String,
     /// Official registry header. Also read from
-    /// LEONIDAMP_MASTER_OFFICIAL_TOKEN. Leave empty for a community shard.
+    /// PRAETOR_MASTER_OFFICIAL_TOKEN. Leave empty for a community shard.
     #[arg(long, default_value = "")]
     master_official_token: String,
     /// Public IP and UDP port written to the registry.
@@ -225,7 +225,7 @@ struct ServeArgs {
     public_address: Option<String>,
     #[arg(long, default_value = "Official")]
     region: String,
-    #[arg(long, default_value = "LeonidaMP Official")]
+    #[arg(long, default_value = "Praetor Official")]
     registry_name: String,
     /// Version shown in the master list. Defaults to the pnet-server version.
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
@@ -236,10 +236,10 @@ struct ServeArgs {
     public_key: Option<PathBuf>,
     #[arg(long, default_value_t = 30)]
     master_interval: u64,
-    /// JSON progression backup. The official server uses /opt/leonidamp/data/progression.json.
+    /// JSON progression backup. The official server uses /opt/praetor/data/progression.json.
     #[arg(long, default_value = "progression.json")]
     progression: PathBuf,
-    /// MariaDB/MySQL URL for account characters. Also LEONIDAMP_DATABASE_URL.
+    /// MariaDB/MySQL URL for account characters. Also PRAETOR_DATABASE_URL.
     #[arg(long)]
     database_url: Option<String>,
     /// Data-only JSON mods. Each may add welcome text and fixed vehicle spawns.
@@ -618,7 +618,7 @@ fn now_ms() -> u64 {
 fn database_url(args: &ServeArgs) -> Option<String> {
     args.database_url
         .clone()
-        .or_else(|| std::env::var("LEONIDAMP_DATABASE_URL").ok())
+                    .or_else(|| std::env::var("PRAETOR_DATABASE_URL").ok())
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty())
 }
@@ -717,19 +717,19 @@ fn run(args: ServeArgs) -> Result<()> {
     apply_mod_vehicles(&core, &manifests);
 
     let admin_token = env_token(&[
-        "LEONIDAMP_SERVER_TOKEN",
-        "LEONIDAMP_ADMIN_TOKEN",
+        "PRAETOR_SERVER_TOKEN",
+        "PRAETOR_ADMIN_TOKEN",
         "EAGLE_EYE_SERVER_TOKEN",
         "EAGLE_EYE_ADMIN_TOKEN",
     ]);
     if auth_db.is_some() && admin_token.is_none() {
-        bail!("accounts need the admin API for logins; set LEONIDAMP_SERVER_TOKEN");
+        bail!("accounts need the admin API for logins; set PRAETOR_SERVER_TOKEN");
     }
     let metrics = Arc::new(Metrics::default());
     if args.metrics {
         let token = admin_token
             .clone()
-            .context("--metrics needs LEONIDAMP_SERVER_TOKEN (the admin token)")?;
+            .context("--metrics needs PRAETOR_SERVER_TOKEN (the admin token)")?;
         metrics_http::start(
             &args.metrics_bind,
             args.metrics_port,
@@ -751,7 +751,7 @@ fn run(args: ServeArgs) -> Result<()> {
         admin::start(core.clone(), config, auth_db, auth_cache.clone())
             .context("start admin API")?;
     } else {
-        tracing::warn!("LEONIDAMP_SERVER_TOKEN is not set; admin HTTP API disabled");
+        tracing::warn!("PRAETOR_SERVER_TOKEN is not set; admin HTTP API disabled");
     }
 
     let shard = build_shard(&args)?;
@@ -770,7 +770,7 @@ fn run(args: ServeArgs) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("interest settings: {error}"))?;
 
     let backend = if protocol == Protocol::Game {
-        Some(Arc::new(LeonidaBackend::new(
+        Some(Arc::new(PraetorBackend::new(
             core.clone(),
             auth_cache,
             &manifests,
@@ -831,7 +831,7 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
         return Ok(None);
     };
     let token = if args.master_token.trim().is_empty() {
-        env_token(&["PNET_MASTER_TOKEN", "LEONIDAMP_MASTER_TOKEN"]).unwrap_or_default()
+        env_token(&["PNET_MASTER_TOKEN", "PRAETOR_MASTER_TOKEN"]).unwrap_or_default()
     } else {
         args.master_token.clone()
     };
@@ -860,7 +860,7 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
     }
     let official_token = if args.master_official_token.trim().is_empty() {
         env_token(&[
-            "LEONIDAMP_MASTER_OFFICIAL_TOKEN",
+            "PRAETOR_MASTER_OFFICIAL_TOKEN",
             "PNET_MASTER_OFFICIAL_TOKEN",
         ])
         .unwrap_or_default()

@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="docs/banner.svg"><img src="docs/banner.png" alt="PRAETOR NET — the game networking stack of the future" width="100%"></a>
+  <a href="docs/banner.png"><img src="docs/banner.png" alt="PRAETOR NET — the game networking stack of the future" width="100%"></a>
 </p>
 
 <h1 align="center">PRAETOR NET / pnet</h1>
@@ -41,7 +41,7 @@ after the join ramp); see
 [Capacity](docs/CAPACITY.md#2000-clients-over-a-real-wan-with-simulated-loss-and-jitter--fails-the-15-hz-bar).
 
 **This repository contains the PRAETOR NET/1 networking stack and the reference
-LeonidaMP server integration.** `pnet-core` is engine-agnostic. The
+game server integration.** `pnet-core` is engine-agnostic. The
 `pnet-server` crate includes the reference game backend and legacy adapter used
 by the official server. The repository contains no game client, launcher, mod,
 map or game content. The optional game-protocol schema is a generic wire
@@ -611,14 +611,14 @@ pnet-server serve [options]
 | `--handshake-workers` | `8` | Handshake worker threads |
 | `--hs-per-ip` | `100000` | Handshake attempts per IP per second |
 | `--seconds` | `0` | Stop after N seconds; 0 runs forever |
-| `--name` | `Praetor Net` | Server name in Welcome |
+| `--name` | `Praetor Official` | Server name in Welcome |
 | `--report` | — | Write a JSON report on exit |
 | `--quiet` | off | Print only the final JSON report |
 | `--master-url` | — | Optional registry base URL |
 | `--master-token` | — | Registry token; or `PNET_MASTER_TOKEN` |
 | `--public-address` | — | Public `IP:port` sent to the registry |
-| `--region` | `Test-Praetor` | Registry region label |
-| `--registry-name` | `Praetor Net` | Registry display name |
+| `--region` | `Official` | Registry region label |
+| `--registry-name` | `Praetor Official` | Registry display name |
 | `--master-interval` | `30` | Registry heartbeat interval, seconds |
 
 For a public shard, lower `--hs-per-ip` to 16–64. The default is high because
@@ -1057,7 +1057,11 @@ mobile network or 8,192 human players.
 
 ## Deployment
 
-A systemd unit is included at [`deploy/pnet.service`](deploy/pnet.service).
+A generic systemd unit is included at [`deploy/pnet.service`](deploy/pnet.service).
+The official shard unit is
+[`deploy/praetor-pnet.service`](deploy/praetor-pnet.service); it runs as
+`praetor` from `/opt/praetor`, listens on UDP `49251` and depends on
+`praetor-master.service`.
 
 ```bash
 sudo useradd --system --home /opt/pnet --shell /usr/sbin/nologin pnet
@@ -1122,11 +1126,12 @@ read-only mode and client configuration.
 │   ├── MCP.md              agent control plane and SSH tunnel pipeline
 │   ├── GAME_PROTOCOL.md    generic game schema and adapter notes
 │   ├── WIRE.md             byte-level wire format
-│   ├── banner.svg          editable banner source
 │   ├── banner.png          rendered repository banner
 │   └── benchmarks/         raw final benchmark reports
 ├── fuzz/                   cargo-fuzz targets (standalone nightly workspace)
-├── deploy/pnet.service     systemd unit
+├── deploy/
+│   ├── pnet.service          generic shard unit
+│   └── praetor-pnet.service  official shard unit
 ├── scripts/                scale, late-join, soak and MCP tunnel wrappers
 ├── Cargo.toml              workspace
 ├── LICENSE                 GPL-3.0

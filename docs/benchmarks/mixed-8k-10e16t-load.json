@@ -1,5 +1,5 @@
 {
-  "protocol": "leonidamp",
+  "protocol": "game",
   "version": "PRAETOR-NET/1",
   "clients_requested": 8000,
   "clients_created": 8000,

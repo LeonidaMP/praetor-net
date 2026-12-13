@@ -419,11 +419,11 @@ can use more entities at a lower session count.
 Supported 9/16 commands:
 
 ```bash
-pnet-server serve --bind 127.0.0.1 --port 39500 --protocol leonidamp \
+pnet-server serve --bind 127.0.0.1 --port 39500 --protocol game \
   --sessions 8192 --tick-hz 30 --snapshot-hz 20 --snap-threads 16 \
   --radius 80 --entities 9 --seconds 250 --report out/mixed-server.json
 
-pnet-load --server 127.0.0.1:39500 --protocol leonidamp --clients 8000 \
+pnet-load --server 127.0.0.1:39500 --protocol game --clients 8000 \
   --threads 16 --seconds 120 --rate 10 --report out/mixed-load.json
 ```
 

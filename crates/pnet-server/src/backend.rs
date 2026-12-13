@@ -1,4 +1,4 @@
-//! LeonidaMP game rules behind the Praetor transport.
+//! Game rules behind the Praetor transport.
 //!
 //! This is deliberately thin. The accounts, character store, moderation,
 //! anti-cheat, vehicles, NPCs and snapshots are the same `Core` used by the
@@ -19,8 +19,8 @@ use crate::state::{now_ms, Core};
 
 const MAX_WELCOME_BODY: usize = 880;
 
-/// The full LeonidaMP game core, shared with the admin and account HTTP API.
-pub struct LeonidaBackend {
+/// The full game core, shared with the admin and account HTTP API.
+pub struct PraetorBackend {
     core: Arc<Mutex<Core>>,
     sessions: Option<Arc<Mutex<SessionCache>>>,
     mod_welcome: Vec<String>,
@@ -28,7 +28,7 @@ pub struct LeonidaBackend {
     last_save_ms: Mutex<u64>,
 }
 
-impl LeonidaBackend {
+impl PraetorBackend {
     pub fn new(
         core: Arc<Mutex<Core>>,
         sessions: Option<Arc<Mutex<SessionCache>>>,
@@ -67,7 +67,7 @@ impl LeonidaBackend {
             return Ok(None);
         };
         if token.trim().is_empty() {
-            return Err("sign in to a LeonidaMP account".into());
+            return Err("sign in to a game account".into());
         }
         cache
             .lock()
@@ -77,7 +77,7 @@ impl LeonidaBackend {
     }
 }
 
-impl GameBackend for LeonidaBackend {
+impl GameBackend for PraetorBackend {
     fn join(&self, _slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
         let account = self.account(token)?;
         let mut core = self.core.lock();
@@ -242,7 +242,7 @@ impl GameBackend for LeonidaBackend {
     }
 
     fn label(&self) -> &'static str {
-        "leonidamp"
+        "game"
     }
 }
 
@@ -282,9 +282,9 @@ mod tests {
     };
     use pnet_core::game_backend::GameBackend;
 
-    fn backend() -> LeonidaBackend {
+    fn backend() -> PraetorBackend {
         let core = Arc::new(Mutex::new(Core::new("Test", 0)));
-        LeonidaBackend::new(core, None, &[], 60.0)
+        PraetorBackend::new(core, None, &[], 60.0)
     }
 
     #[test]
@@ -367,7 +367,7 @@ mod tests {
             welcome: Some("Welcome to the test".into()),
             vehicles: Vec::new(),
         }];
-        let backend = LeonidaBackend::new(core, Some(Arc::new(Mutex::new(cache))), &mods, 60.0);
+        let backend = PraetorBackend::new(core, Some(Arc::new(Mutex::new(cache))), &mods, 60.0);
 
         assert!(backend.join(0, "Alice", "").is_err());
         let ticket = backend.join(0, "Alice", &token).expect("account join");
@@ -395,7 +395,7 @@ mod tests {
             }],
         }];
         apply_mod_vehicles(&core, &mods);
-        let backend = LeonidaBackend::new(core, None, &mods, 60.0);
+        let backend = PraetorBackend::new(core, None, &mods, 60.0);
         let ticket = backend.join(0, "Alice", "").expect("join");
         match bincode::deserialize::<ServerMessage>(&ticket.welcome).expect("welcome") {
             ServerMessage::Welcome { vehicles, .. } => {

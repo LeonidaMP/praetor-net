@@ -22,7 +22,7 @@ SSH local-forward  ── encrypted ──>  remote 127.0.0.1:39002
 
 - The admin listener must stay on `127.0.0.1`. The MCP client refuses a URL
   that is not a plain `http://` origin.
-- The bearer token comes from `LEONIDAMP_SERVER_TOKEN`. It is never a command
+- The bearer token comes from `PRAETOR_SERVER_TOKEN`. It is never a command
   line argument, never written to the repository and never returned by a tool.
 - The MCP server has no shell, file, process or generic HTTP tool. Each tool maps
   to one admin route.
@@ -44,7 +44,7 @@ Set the admin token in the environment of the MCP client. Do not paste it into
 a shell history or a committed configuration file.
 
 ```powershell
-$env:LEONIDAMP_SERVER_TOKEN = "<admin token from the server host>"
+$env:PRAETOR_SERVER_TOKEN = "<admin token from the server host>"
 .\target\release\pnet-mcp.exe --admin-url http://127.0.0.1:39002 --max-players 2048
 ```
 
@@ -74,10 +74,10 @@ sees one command; the wrapper cleans up SSH when the client closes the pipe.
 ```powershell
 cd praetor-net
 cargo build -p pnet-mcp --release
-$env:LEONIDAMP_SERVER_TOKEN = "<admin token>"
+$env:PRAETOR_SERVER_TOKEN = "<admin token>"
 .\scripts\pnet-mcp-tunnel.ps1 `
     -SshTarget root@192.34.102.143 `
-    -SshKey "$HOME\.ssh\leonidamp_deploy" `
+    -SshKey "$HOME\.ssh\praetor_deploy" `
     -LocalPort 39012 `
     -RemotePort 39002 `
     -MaxPlayers 2048
@@ -86,7 +86,7 @@ $env:LEONIDAMP_SERVER_TOKEN = "<admin token>"
 The equivalent raw tunnel, for a client that manages SSH itself, is:
 
 ```bash
-ssh -i ~/.ssh/leonidamp_deploy -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+ssh -i ~/.ssh/praetor_deploy -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
     -N -L 39012:127.0.0.1:39002 root@192.34.102.143
 ```
 
@@ -105,7 +105,7 @@ An MCP client configuration is normally:
         "-File", "C:\\path\\to\\praetor-net\\scripts\\pnet-mcp-tunnel.ps1"
       ],
       "env": {
-        "LEONIDAMP_SERVER_TOKEN": "<set in the client secret store, not in a commit>"
+        "PRAETOR_SERVER_TOKEN": "<set in the client secret store, not in a commit>"
       }
     }
   }

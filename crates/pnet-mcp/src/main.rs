@@ -33,7 +33,7 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let token = std::env::var("LEONIDAMP_SERVER_TOKEN").unwrap_or_default();
+    let token = std::env::var("PRAETOR_SERVER_TOKEN").unwrap_or_default();
     let admin = AdminClient::new(&cli.admin_url, token)?;
     McpServer::new(admin, cli.read_only, cli.max_players)
         .serve_stdio()

@@ -15,7 +15,7 @@ if [ ! -f keys/server.key ] || [ ! -f keys/server.pub ]; then
 fi
 
 ./target/release/pnet-server serve \
-  --key keys/server.key --port "$PORT" --protocol leonidamp \
+  --key keys/server.key --port "$PORT" --protocol game \
   --radius 100 --entities 16 --seconds 35 \
   --report "$OUT/late-server.json" > "$OUT/late-server.log" 2>&1 &
 SPID=$!
@@ -24,14 +24,14 @@ sleep 1
 
 ./target/release/pnet-load \
   --server "127.0.0.1:$PORT" --public-key keys/server.pub \
-  --protocol leonidamp --clients 100 --threads 8 --seconds 8 \
+  --protocol game --clients 100 --threads 8 --seconds 8 \
   > "$OUT/late-base.log" 2>&1 &
 BASE=$!
 sleep 4
 
 ./target/release/pnet-load \
   --server "127.0.0.1:$PORT" --public-key keys/server.pub \
-  --protocol leonidamp --clients 1 --threads 1 --seconds 5 \
+  --protocol game --clients 1 --threads 1 --seconds 5 \
   --report "$OUT/late-one.json" > "$OUT/late-one.log" 2>&1
 LATE=$?
 set +e

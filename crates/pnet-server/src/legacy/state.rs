@@ -2792,7 +2792,7 @@ mod tests {
     #[test]
     fn progression_and_balance_survive_a_restart() {
         let path = std::env::temp_dir().join(format!(
-            "leonidamp-progression-test-{}.json",
+            "pnet-progression-test-{}.json",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

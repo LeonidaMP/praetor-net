@@ -2927,7 +2927,7 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
             if token.contains(['\r', '\n']) {
                 bail!("official registry token must not contain line breaks");
             }
-            Ok(format!("X-Leonidamp-Official-Token: {token}\r\n"))
+            Ok(format!("X-Praetor-Official-Token: {token}\r\n"))
         })
         .transpose()?
         .unwrap_or_default();
