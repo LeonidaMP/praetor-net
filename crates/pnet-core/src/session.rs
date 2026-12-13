@@ -865,12 +865,14 @@ mod tests {
         let mut tx = ReliableTx::default();
         tx.enqueue(proto::KIND_EVENT, b"x", None, 0);
         let mut now = 0;
-        while now < 20_000 && !tx.overflowed() {
+        while now < 30_000 && !tx.overflowed() {
             now += 250;
             tx.due(now);
         }
+        assert!(!tx.overflowed(), "the stall limit is 30 s");
+        tx.due(31_000);
         assert!(tx.overflowed());
-        assert!(now > 15_000);
+        assert!(tx.stall_overflowed());
         assert_eq!(tx.stats.stalled, 1);
     }
 

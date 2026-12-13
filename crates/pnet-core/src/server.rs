@@ -2236,11 +2236,11 @@ impl Server {
     fn send_snapshots(&mut self, now: u64) {
         const SNAPSHOT_BUDGET_MS: u128 = 15;
         const SNAPSHOT_BATCH: usize = 64;
-        // Key the budget to the configured session cap, not the slot-vector
-        // length: the vector can be longer than --sessions. The production
-        // game cap keeps its full 20 Hz pass; only the scale-test cap exceeds
-        // this.
-        const SNAPSHOT_BUDGET_ABOVE: usize = 2_048;
+        // A full 2,048 pass took 352 ms and blocked packet intake. Budget the
+        // production cap too: a 256-session batch took up to 26 ms in the local
+        // 2k check. The scale-test cap keeps the tighter 64-session batch.
+        const SNAPSHOT_BUDGET_AT_CAP: usize = 2_048;
+        const SNAPSHOT_BATCH_AT_CAP: usize = 256;
         let span = tracing::debug_span!(
             "snapshot_pass",
             sessions = self.slots.len(),
@@ -2258,13 +2258,19 @@ impl Server {
         }
         let mut cursor = self.snapshot_cursor % total;
         let mut processed = 0usize;
-        let over_cap = self.cfg.max_sessions as usize > SNAPSHOT_BUDGET_ABOVE;
-        let budget = if over_cap {
+        let at_cap = self.cfg.max_sessions as usize >= SNAPSHOT_BUDGET_AT_CAP;
+        let budget = if at_cap {
             SNAPSHOT_BUDGET_MS
         } else {
             u128::MAX
         };
-        let batch = if over_cap { SNAPSHOT_BATCH } else { total };
+        let batch = if self.cfg.max_sessions as usize == SNAPSHOT_BUDGET_AT_CAP {
+            SNAPSHOT_BATCH_AT_CAP
+        } else if at_cap {
+            SNAPSHOT_BATCH
+        } else {
+            total
+        };
         let (mut sent, mut bytes, mut errors) = (0u64, 0u64, 0u64);
         let (mut deltas, mut compressed, mut prioritized) = (0u64, 0u64, 0u64);
         while processed < total {
@@ -2400,6 +2406,7 @@ impl Server {
             // is alive and sending. Keep a live session; only an essential
             // queue overflow, an idle session or a silent stalled one closes.
             let stalled_but_live = stall_overflowed && !queue_overflowed && quiet_ms <= 5_000;
+            let close = idle || (overflowed && !stalled_but_live);
             if overflowed && !idle && !stalled_but_live {
                 // The essential backlog overflowed or a reliable frame stayed
                 // unacknowledged for the stall limit: the ordered channel can
@@ -2418,7 +2425,7 @@ impl Server {
                     "reliable channel overflowed: closing the session"
                 );
             }
-            if idle || overflowed {
+            if close {
                 if let Some(session) = self.slots[slot].take() {
                     if let Some(link) = self.shard.as_mut() {
                         link.on_session_closed(
@@ -2979,6 +2986,80 @@ fn random_salt() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game_backend::JoinTicket;
+
+    struct TestBackend;
+
+    impl GameBackend for TestBackend {
+        fn join(&self, slot: u32, name: &str, _token: &str) -> Result<JoinTicket, String> {
+            Ok(JoinTicket {
+                player_id: slot as u64 + 1,
+                name: name.into(),
+                welcome: proto8::welcome(slot as u64 + 1, 30, 20, "Test"),
+                frames: Vec::new(),
+            })
+        }
+
+        fn leave(&self, _player_id: u64) -> Vec<AppFrame> {
+            Vec::new()
+        }
+
+        fn message(&self, _player_id: u64, _data: &[u8]) -> Vec<AppFrame> {
+            Vec::new()
+        }
+
+        fn welcome(&self, player_id: u64) -> Option<Vec<u8>> {
+            Some(proto8::welcome(player_id, 30, 20, "Test"))
+        }
+
+        fn snapshot(&self, _player_id: u64) -> Option<Vec<u8>> {
+            Some(vec![0])
+        }
+
+        fn tick(&self) -> Vec<AppFrame> {
+            Vec::new()
+        }
+
+        fn periodic(&self) -> Vec<AppFrame> {
+            Vec::new()
+        }
+    }
+
+    fn test_server() -> Server {
+        Server::new(
+            ServerConfig {
+                bind: "127.0.0.1".into(),
+                port: 0,
+                max_sessions: 4,
+                protocol: Protocol::Game,
+                quiet: true,
+                snapshot_threads: 2,
+                handshake_workers: 1,
+                backend: Some(Arc::new(TestBackend)),
+                ..Default::default()
+            },
+            vec![0u8; crypto::SERVER_SK_LEN],
+        )
+        .unwrap()
+    }
+
+    fn test_session(slot: u32, now: u64) -> Session {
+        let mut session = Session::new(
+            1,
+            slot,
+            "127.0.0.1:9".parse().unwrap(),
+            "Test".into(),
+            crypto::SessionKeys {
+                c2s: [1u8; 32],
+                s2c: [2u8; 32],
+            },
+            now,
+            20,
+            1_000_000,
+        );
+        session.joined = true;
+        session
+    }
 
     #[test]
     fn config_defaults_are_bounded() {
@@ -3142,5 +3223,133 @@ mod tests {
         assert_eq!(report.handshakes, 0);
         assert_eq!(report.sessions_peak, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn welcome_ack_gates_snapshots() {
+        let mut server = test_server();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut session = test_session(0, 0);
+        session.addr = receiver.local_addr().unwrap();
+        let welcome_id = session.rel_tx.enqueue(
+            proto::KIND_WELCOME8,
+            b"welcome",
+            session.rel_rx.ack(),
+            0,
+        );
+        session.welcome_msg_id = welcome_id;
+        session.welcome_at_ms = 0;
+        session.welcome_acked = false;
+        server.slots[0] = Some(session);
+
+        server.send_snapshots(0);
+        assert_eq!(
+            server.counters.snapshots_sent, 0,
+            "no snapshot before Welcome is acknowledged"
+        );
+        assert_eq!(server.slots[0].as_ref().unwrap().snapshots_sent, 0);
+
+        assert_eq!(server.slots[0].as_mut().unwrap().rel_tx.ack(welcome_id), 1);
+        server.note_welcome_ack(0, 0);
+        assert!(server.slots[0].as_ref().unwrap().welcome_acked);
+        assert_eq!(server.counters.welcome_acked, 1);
+
+        server.send_snapshots(0);
+        assert!(
+            server.counters.snapshots_sent > 0,
+            "snapshots start after the real Welcome ACK"
+        );
+        assert!(server.slots[0].as_ref().unwrap().snapshots_sent > 0);
+    }
+
+    #[test]
+    fn retried_hello_does_not_send_a_second_welcome() {
+        let mut server = test_server();
+        let mut session = test_session(0, 0);
+        session.joined = false;
+        server.slots[0] = Some(session);
+        let hello = proto8::hello("Test");
+
+        server.on_hello(0, &hello, 0);
+        assert_eq!(server.counters.welcome_sent, 1);
+        assert_eq!(server.counters.join_calls, 1);
+        assert_eq!(server.slots[0].as_ref().unwrap().rel_tx.in_flight(), 1);
+
+        server.on_hello(0, &hello, 500);
+        assert_eq!(
+            server.counters.welcome_sent, 1,
+            "a retried Hello must not enqueue another Welcome"
+        );
+        assert_eq!(
+            server.counters.join_calls, 1,
+            "a retried Hello must not join the backend twice"
+        );
+        assert_eq!(server.slots[0].as_ref().unwrap().rel_tx.in_flight(), 1);
+    }
+
+    #[test]
+    fn live_stalled_session_is_kept_and_silent_one_closes() {
+        let mut server = test_server();
+        let now = 31_000;
+        let mut session = test_session(0, now);
+        let mut tx = ReliableTx::with_policy(RelPolicy {
+            stall_ms: 30_000,
+            ..Default::default()
+        });
+        tx.enqueue(proto::KIND_EVENT, b"x", None, 0);
+        assert_eq!(tx.due(now), vec![0]);
+        assert!(tx.stall_overflowed());
+        session.rel_tx = tx;
+        session.last_seen_ms = now - 1_000;
+        server.slots[0] = Some(session);
+
+        server.housekeeping(now);
+        assert!(
+            server.slots[0].is_some(),
+            "a session that is still sending must survive the 30 s stall"
+        );
+        assert_eq!(server.counters.reliable_stall_closed, 0);
+
+        server.slots[0].as_mut().unwrap().last_seen_ms = now - 5_000;
+        server.housekeeping(now);
+        assert!(
+            server.slots[0].is_some(),
+            "5 s is the live boundary"
+        );
+        assert_eq!(server.counters.reliable_stall_closed, 0);
+
+        server.slots[0].as_mut().unwrap().last_seen_ms = now - 5_001;
+        server.housekeeping(now);
+        assert!(
+            server.slots[0].is_none(),
+            "a silent stalled session must close"
+        );
+        assert_eq!(server.counters.reliable_stall_closed, 1);
+    }
+
+    #[test]
+    fn live_queue_overflow_still_closes() {
+        let mut server = test_server();
+        let now = 31_000;
+        let mut session = test_session(0, now);
+        let mut tx = ReliableTx::with_policy(RelPolicy {
+            window: 1,
+            max_queued: [0, 16, 4],
+            ..Default::default()
+        });
+        tx.enqueue(proto::KIND_WELCOME8, b"one", None, 0);
+        tx.enqueue(proto::KIND_WELCOME8, b"two", None, 0);
+        assert!(tx.queue_overflowed());
+        session.rel_tx = tx;
+        session.last_seen_ms = now - 1_000;
+        server.slots[0] = Some(session);
+
+        server.housekeeping(now);
+        assert!(
+            server.slots[0].is_none(),
+            "a queue overflow must close even a live session"
+        );
+        assert_eq!(server.counters.reliable_queue_overflow_closed, 1);
+        assert_eq!(server.counters.reliable_stall_closed, 0);
     }
 }
