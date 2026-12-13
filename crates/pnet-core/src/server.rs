@@ -302,6 +302,20 @@ pub struct ServerReport {
     /// Reliable messages waiting or in flight right now, all sessions.
     pub reliable_queued_now: u64,
     pub reliable_in_flight_now: u64,
+    /// Join-path latency and Welcome acknowledgement counters.
+    pub join_calls: u64,
+    pub join_us_total: u64,
+    pub join_us_max: u64,
+    pub welcome_sent: u64,
+    pub welcome_acked: u64,
+    pub welcome_ack_us_total: u64,
+    pub welcome_ack_us_max: u64,
+    /// Sessions closed by an essential queue overflow and by a reliable stall.
+    pub reliable_queue_overflow_closed: u64,
+    pub reliable_stall_closed: u64,
+    /// Snapshot passes, including passes that stopped on the time budget.
+    pub snapshot_passes: u64,
+    pub snapshot_partial_passes: u64,
     /// Multi-shard counters, when this server runs as a shard.
     pub shard: Option<crate::shard::ShardStats>,
 }
@@ -374,6 +388,17 @@ struct Counters {
     /// Stats of closed sessions, so the report covers the whole run.
     retired_interest: crate::interest::InterestStats,
     retired_reliable: RelStats,
+    join_calls: u64,
+    join_us_total: u64,
+    join_us_max: u64,
+    welcome_sent: u64,
+    welcome_acked: u64,
+    welcome_ack_us_total: u64,
+    welcome_ack_us_max: u64,
+    reliable_queue_overflow_closed: u64,
+    reliable_stall_closed: u64,
+    snapshot_passes: u64,
+    snapshot_partial_passes: u64,
 }
 
 pub struct Server {
@@ -420,6 +445,8 @@ pub struct Server {
     status_last_tick: u64,
     status_cpu_secs: Option<f64>,
     snapshot_lag_last_ms: u64,
+    /// First slot of the next time-budgeted snapshot pass.
+    snapshot_cursor: usize,
     snapshot_pass_last_ms: u64,
     snapshot_pass_max_ms: u64,
     loop_lag_max_ms: u64,
@@ -599,6 +626,7 @@ impl Server {
             },
             next_tick_ms: 0,
             next_snapshot_ms: 0,
+            snapshot_cursor: 0,
             next_reliable_ms: 0,
             next_npc_ms: 0,
             next_sweep_ms: 0,
@@ -674,7 +702,14 @@ impl Server {
                 self.snapshot_lag_last_ms = behind;
                 self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind);
                 self.send_snapshots(now);
-                self.next_snapshot_ms = now + (1000 / self.cfg.snapshot_hz.max(1)) as u64;
+                let snapshot_interval = (1000 / self.cfg.snapshot_hz.max(1)) as u64;
+                // A pass that stopped on its time budget resumes on the next
+                // loop, after the packet drain, instead of blocking the socket.
+                self.next_snapshot_ms = if self.snapshot_cursor == 0 {
+                    now + snapshot_interval
+                } else {
+                    now
+                };
             }
             if now >= self.next_reliable_ms {
                 self.send_reliable(now);
@@ -865,6 +900,17 @@ impl Server {
                 .flatten()
                 .map(|s| s.rel_tx.in_flight() as u64)
                 .sum(),
+            join_calls: self.counters.join_calls,
+            join_us_total: self.counters.join_us_total,
+            join_us_max: self.counters.join_us_max,
+            welcome_sent: self.counters.welcome_sent,
+            welcome_acked: self.counters.welcome_acked,
+            welcome_ack_us_total: self.counters.welcome_ack_us_total,
+            welcome_ack_us_max: self.counters.welcome_ack_us_max,
+            reliable_queue_overflow_closed: self.counters.reliable_queue_overflow_closed,
+            reliable_stall_closed: self.counters.reliable_stall_closed,
+            snapshot_passes: self.counters.snapshot_passes,
+            snapshot_partial_passes: self.counters.snapshot_partial_passes,
             shard: self.shard.as_ref().map(|link| link.stats.clone()),
         }
     }
@@ -1084,6 +1130,14 @@ impl Server {
             "rel_in_flight": self.slots.iter().flatten().map(|s| s.rel_tx.in_flight()).sum::<usize>(),
             "rel_dropped": self.slots.iter().flatten().map(|s| s.rel_tx.dropped).sum::<u64>(),
             "rel_overflow_closed": self.counters.reliable_overflow_closed,
+            "rel_overflow_queue": self.counters.reliable_queue_overflow_closed,
+            "rel_overflow_stall": self.counters.reliable_stall_closed,
+            "join_calls": self.counters.join_calls,
+            "join_us_max": self.counters.join_us_max,
+            "welcome_sent": self.counters.welcome_sent,
+            "welcome_acked": self.counters.welcome_acked,
+            "snapshot_passes": self.counters.snapshot_passes,
+            "snapshot_partial": self.counters.snapshot_partial_passes,
             "shard": shard_status,
         });
         println!("{status}");
@@ -1330,6 +1384,7 @@ impl Server {
                 _ => {}
             }
         }
+        self.note_welcome_ack(slot, now);
         if announce_identity {
             self.announce_identity(slot);
         }
@@ -1369,6 +1424,15 @@ impl Server {
             return;
         }
         if let Some(backend) = self.backend.clone() {
+            // A retried Hello for a session that already has a Welcome must
+            // not create a second backend player or inflate the join counters.
+            if self.slots[slot as usize]
+                .as_ref()
+                .is_some_and(|session| session.joined)
+            {
+                return;
+            }
+            let join_started = Instant::now();
             let ticket = match backend.join(slot, &name, &token) {
                 Ok(ticket) => ticket,
                 Err(reason) => {
@@ -1376,6 +1440,10 @@ impl Server {
                     return;
                 }
             };
+            let join_us = join_started.elapsed().as_micros() as u64;
+            self.counters.join_calls += 1;
+            self.counters.join_us_total += join_us;
+            self.counters.join_us_max = self.counters.join_us_max.max(join_us);
             if ticket.welcome.len() > crate::session::MAX_RELIABLE_BODY {
                 self.counters.send_errors += 1;
                 self.reject_join(slot, "welcome does not fit one reliable frame", now);
@@ -1390,12 +1458,15 @@ impl Server {
                 }
                 session.player_id = ticket.player_id;
                 session.name = ticket.name;
-                session.rel_tx.enqueue(
+                session.welcome_acked = false;
+                session.welcome_at_ms = now;
+                session.welcome_msg_id = session.rel_tx.enqueue(
                     proto::KIND_WELCOME8,
                     &ticket.welcome,
                     session.rel_rx.ack(),
                     now,
                 );
+                self.counters.welcome_sent += 1;
                 session.joined = true;
                 session.last_welcome_ms = now;
                 let _ = session.send_due_reliable(&self.socket, now);
@@ -1783,6 +1854,29 @@ impl Server {
         }
     }
 
+    /// Mark the game Welcome acknowledged once its frame leaves the reliable
+    /// window. Until then the session gets no snapshots: a client cannot use
+    /// world state before it has the Welcome, and the extra sends are what
+    /// starve the receive loop during a join wave.
+    fn note_welcome_ack(&mut self, slot: u32, now: u64) {
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        if session.welcome_acked || session.welcome_msg_id == u32::MAX {
+            return;
+        }
+        if session.rel_tx.is_pending(session.welcome_msg_id) {
+            return;
+        }
+        session.welcome_acked = true;
+        let wait_us = now
+            .saturating_sub(session.welcome_at_ms)
+            .saturating_mul(1000);
+        self.counters.welcome_acked += 1;
+        self.counters.welcome_ack_us_total += wait_us;
+        self.counters.welcome_ack_us_max = self.counters.welcome_ack_us_max.max(wait_us);
+    }
+
     fn send_reliable_message(&mut self, slot: u32, message: &proto8::ServerMessage) {
         if self.cfg.protocol != Protocol::Game {
             return;
@@ -1932,7 +2026,10 @@ impl Server {
                     .as_ref()
                     .map(|s| s.addr == addr)
                     .unwrap_or(false);
-                if exists {
+                // Compact clients rely on this repeat; game clients have a
+                // reliable Welcome and retry Hello instead. Re-sending here
+                // doubled every game Welcome during the 8k join wave.
+                if exists && self.cfg.protocol == Protocol::Compact {
                     self.send_welcome(slot, now);
                 }
             }
@@ -2042,9 +2139,12 @@ impl Server {
             let Some(session) = self.slots[slot as usize].as_mut() else {
                 return;
             };
-            session
+            session.welcome_acked = false;
+            session.welcome_at_ms = now;
+            session.welcome_msg_id = session
                 .rel_tx
                 .enqueue(proto::KIND_WELCOME8, &welcome, session.rel_rx.ack(), now);
+            self.counters.welcome_sent += 1;
             session.joined = true;
             session.last_welcome_ms = now;
             let _ = session.send_due_reliable(&self.socket, now);
@@ -2134,6 +2234,13 @@ impl Server {
     }
 
     fn send_snapshots(&mut self, now: u64) {
+        const SNAPSHOT_BUDGET_MS: u128 = 15;
+        const SNAPSHOT_BATCH: usize = 64;
+        // Key the budget to the configured session cap, not the slot-vector
+        // length: the vector can be longer than --sessions. The production
+        // game cap keeps its full 20 Hz pass; only the scale-test cap exceeds
+        // this.
+        const SNAPSHOT_BUDGET_ABOVE: usize = 2_048;
         let span = tracing::debug_span!(
             "snapshot_pass",
             sessions = self.slots.len(),
@@ -2145,53 +2252,89 @@ impl Server {
         self.world.rebuild_grid();
         let frame = self.world.frame(now);
         let threads = self.cfg.snapshot_threads.clamp(1, 32);
-        let chunk_size = self.slots.len().div_ceil(threads);
-        let sock = &self.socket;
-        let cfg = &self.cfg;
-        let frame_ref = &frame;
-        let backend = self.backend.as_deref();
-        let world_snapshot = self.world_snapshot;
-        let (sent, bytes, errors, deltas, compressed, prioritized) = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for (index, slice) in self.slots.chunks_mut(chunk_size).enumerate() {
-                handles.push(scope.spawn(move || {
-                    send_chunk(
-                        sock,
-                        cfg,
-                        frame_ref,
-                        backend,
-                        slice,
-                        index * chunk_size,
-                        now,
-                        server_ms,
-                        world_snapshot,
-                    )
-                }));
+        let total = self.slots.len();
+        if total == 0 {
+            return;
+        }
+        let mut cursor = self.snapshot_cursor % total;
+        let mut processed = 0usize;
+        let over_cap = self.cfg.max_sessions as usize > SNAPSHOT_BUDGET_ABOVE;
+        let budget = if over_cap {
+            SNAPSHOT_BUDGET_MS
+        } else {
+            u128::MAX
+        };
+        let batch = if over_cap { SNAPSHOT_BATCH } else { total };
+        let (mut sent, mut bytes, mut errors) = (0u64, 0u64, 0u64);
+        let (mut deltas, mut compressed, mut prioritized) = (0u64, 0u64, 0u64);
+        while processed < total {
+            if processed > 0 && pass_start.elapsed().as_millis() >= budget {
+                break;
             }
-            let mut sent = 0u64;
-            let mut bytes = 0u64;
-            let mut errors = 0u64;
-            let mut deltas = 0u64;
-            let mut compressed = 0u64;
-            let mut prioritized = 0u64;
-            for handle in handles {
-                let (
-                    chunk_sent,
-                    chunk_bytes,
-                    chunk_errors,
-                    chunk_deltas,
-                    chunk_compressed,
-                    chunk_prioritized,
-                ) = handle.join().expect("sender panicked");
-                sent += chunk_sent;
-                bytes += chunk_bytes;
-                errors += chunk_errors;
-                deltas += chunk_deltas;
-                compressed += chunk_compressed;
-                prioritized += chunk_prioritized;
+            let end = (cursor + batch).min(total);
+            let len = (end - cursor).min(total - processed);
+            if len == 0 {
+                break;
             }
-            (sent, bytes, errors, deltas, compressed, prioritized)
-        });
+            let end = cursor + len;
+            let chunk_size = len.div_ceil(threads);
+            let sock = &self.socket;
+            let cfg = &self.cfg;
+            let frame_ref = &frame;
+            let backend = self.backend.as_deref();
+            let world_snapshot = self.world_snapshot;
+            let (chunk_sent, chunk_bytes, chunk_errors, chunk_deltas, chunk_compressed, chunk_prioritized) =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for (index, slice) in self.slots[cursor..end].chunks_mut(chunk_size).enumerate() {
+                        handles.push(scope.spawn(move || {
+                            send_chunk(
+                                sock,
+                                cfg,
+                                frame_ref,
+                                backend,
+                                slice,
+                                cursor + index * chunk_size,
+                                now,
+                                server_ms,
+                                world_snapshot,
+                            )
+                        }));
+                    }
+                    let mut sent = 0u64;
+                    let mut bytes = 0u64;
+                    let mut errors = 0u64;
+                    let mut deltas = 0u64;
+                    let mut compressed = 0u64;
+                    let mut prioritized = 0u64;
+                    for handle in handles {
+                        let (
+                            chunk_sent,
+                            chunk_bytes,
+                            chunk_errors,
+                            chunk_deltas,
+                            chunk_compressed,
+                            chunk_prioritized,
+                        ) = handle.join().expect("sender panicked");
+                        sent += chunk_sent;
+                        bytes += chunk_bytes;
+                        errors += chunk_errors;
+                        deltas += chunk_deltas;
+                        compressed += chunk_compressed;
+                        prioritized += chunk_prioritized;
+                    }
+                    (sent, bytes, errors, deltas, compressed, prioritized)
+                });
+            sent += chunk_sent;
+            bytes += chunk_bytes;
+            errors += chunk_errors;
+            deltas += chunk_deltas;
+            compressed += chunk_compressed;
+            prioritized += chunk_prioritized;
+            processed += len;
+            cursor = if end == total { 0 } else { end };
+        }
+        self.snapshot_cursor = if processed >= total { 0 } else { cursor };
         self.counters.priority_snapshots += prioritized;
         self.counters.packets_out += sent;
         self.counters.bytes_out += bytes;
@@ -2199,6 +2342,10 @@ impl Server {
         self.counters.send_errors += errors;
         self.counters.delta_snapshots += deltas;
         self.counters.compressed_snapshots += compressed;
+        self.counters.snapshot_passes += 1;
+        if processed < total {
+            self.counters.snapshot_partial_passes += 1;
+        }
         let elapsed = pass_start.elapsed().as_millis() as u64;
         self.snapshot_pass_last_ms = elapsed;
         self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(elapsed);
@@ -2236,21 +2383,40 @@ impl Server {
         let mut stale_slots = Vec::new();
         let mut stale_players = Vec::new();
         for slot in 0..self.slots.len() {
-            let (idle, overflowed) = self.slots[slot]
+            let (idle, overflowed, queue_overflowed, stall_overflowed, quiet_ms) = self.slots[slot]
                 .as_ref()
                 .map(|s| {
                     (
                         now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS,
                         s.rel_tx.overflowed(),
+                        s.rel_tx.queue_overflowed(),
+                        s.rel_tx.stall_overflowed(),
+                        now.saturating_sub(s.last_seen_ms),
                     )
                 })
-                .unwrap_or((false, false));
-            if overflowed && !idle {
+                .unwrap_or((false, false, false, false, u64::MAX));
+            // A join wave delays the server's own packet loop, so a Welcome
+            // can stay unacknowledged past the stall limit while the client
+            // is alive and sending. Keep a live session; only an essential
+            // queue overflow, an idle session or a silent stalled one closes.
+            let stalled_but_live = stall_overflowed && !queue_overflowed && quiet_ms <= 5_000;
+            if overflowed && !idle && !stalled_but_live {
                 // The essential backlog overflowed or a reliable frame stayed
                 // unacknowledged for the stall limit: the ordered channel can
                 // no longer keep its promise. Close instead of stalling.
                 self.counters.reliable_overflow_closed += 1;
-                tracing::warn!(slot, "reliable channel overflowed: closing the session");
+                if queue_overflowed {
+                    self.counters.reliable_queue_overflow_closed += 1;
+                }
+                if stall_overflowed {
+                    self.counters.reliable_stall_closed += 1;
+                }
+                tracing::warn!(
+                    slot,
+                    queue_overflow = queue_overflowed,
+                    stall = stall_overflowed,
+                    "reliable channel overflowed: closing the session"
+                );
             }
             if idle || overflowed {
                 if let Some(session) = self.slots[slot].take() {
@@ -2375,6 +2541,12 @@ fn send_chunk(
             continue;
         };
         if !session.confirmed || !session.joined {
+            continue;
+        }
+        // Do not send world state before the client has the Welcome. During a
+        // join wave these writes are wasted and keep the receive loop from
+        // reading the Acknowledgements that unblock the reliable channel.
+        if cfg.protocol == Protocol::Game && !session.welcome_acked {
             continue;
         }
         // A session whose player moved to another shard keeps its view only

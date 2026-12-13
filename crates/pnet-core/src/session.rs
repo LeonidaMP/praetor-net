@@ -44,6 +44,12 @@ pub struct Session {
     pub last_input_seq: u32,
     pub frag_msg: u32,
     pub last_welcome_ms: u64,
+    /// The game Welcome was acknowledged, so snapshots can start.
+    pub welcome_acked: bool,
+    /// Reliable id of the Welcome frame, or `u32::MAX` while it waits.
+    pub welcome_msg_id: u32,
+    /// Time the Welcome was queued, for the acknowledgement latency.
+    pub welcome_at_ms: u64,
     pub rtt_ms: u32,
     pub snapshots_sent: u64,
     pub inputs: u64,
@@ -113,6 +119,9 @@ impl Session {
             last_input_seq: 0,
             frag_msg: 1,
             last_welcome_ms: 0,
+            welcome_acked: true,
+            welcome_msg_id: u32::MAX,
+            welcome_at_ms: 0,
             rtt_ms: 0,
             snapshots_sent: 0,
             inputs: 0,
@@ -258,7 +267,7 @@ impl Default for RelPolicy {
             max_queued_bytes: [4 << 20, 2 << 20, 256 << 10],
             deadline_ms: [0, 3_000, 500],
             gameplay_per_cosmetic: 4,
-            stall_ms: 15_000,
+            stall_ms: 30_000,
         }
     }
 }
@@ -324,6 +333,8 @@ pub struct ReliableTx {
     policy: RelPolicy,
     cosmetic_credit: u32,
     overflowed: bool,
+    queue_overflowed: bool,
+    stall_overflowed: bool,
     pub enqueued: u64,
     pub retransmits: u64,
     /// Messages dropped while waiting (deadline or cap). Never one in flight.
@@ -350,6 +361,8 @@ impl ReliableTx {
             },
             cosmetic_credit: 0,
             overflowed: false,
+            queue_overflowed: false,
+            stall_overflowed: false,
             enqueued: 0,
             retransmits: 0,
             dropped: 0,
@@ -405,6 +418,7 @@ impl ReliableTx {
             // An essential message cannot be dropped. Keep it and report
             // the overflow; the owner closes the session.
             self.overflowed = true;
+            self.queue_overflowed = true;
         }
         self.queued_bytes[index] += len;
         self.queues[index].push_back(Waiting {
@@ -552,6 +566,7 @@ impl ReliableTx {
             }
             if now_ms.saturating_sub(p.first_ms) > self.policy.stall_ms {
                 self.overflowed = true;
+                self.stall_overflowed = true;
             }
             if p.sacked {
                 self.stats.sacked_skips += 1;
@@ -586,6 +601,20 @@ impl ReliableTx {
 
     pub fn queued(&self) -> usize {
         self.queues.iter().map(|queue| queue.len()).sum()
+    }
+
+    pub fn is_pending(&self, id: u32) -> bool {
+        self.pending.contains_key(&id)
+    }
+
+    /// The essential backlog overflowed and was closed by the owner.
+    pub fn queue_overflowed(&self) -> bool {
+        self.queue_overflowed
+    }
+
+    /// A frame stayed unacknowledged past the stall limit.
+    pub fn stall_overflowed(&self) -> bool {
+        self.stall_overflowed
     }
 
     /// The essential backlog overflowed or a frame stayed unacknowledged for
