@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Private preview · version 0.1.0 · Rust 2021 · GPL-3.0-or-later</em>
+  <em>Public preview · version 0.1.0 · Rust 2021 · GPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -77,7 +77,7 @@ contract for an adapter that you own.
 
 ## Status
 
-**Private preview.** The repository is private while the API, wire format and
+**Public preview.** The repository is public while the API, wire format and
 operational model settle. PRAETOR NET/1 is a working stack, not a finished
 product. The wire format is at version 3; the build state and the external 1.0
 gates are in [release status](docs/RELEASE.md).
@@ -473,7 +473,7 @@ Large game-protocol messages use unreliable fragments:
 ### Clone and build
 
 ```bash
-git clone https://github.com/LeonidaMP/praetor-net.git
+git clone https://github.com/nobody71004/praetor-net.git
 cd praetor-net
 cargo build --release
 ```
