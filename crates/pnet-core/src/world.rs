@@ -35,6 +35,8 @@ pub const ALIAS_TTL_MS: u64 = 3_000;
 /// from that interval is noise (thousands of m/s) and would make every
 /// viewer's extrapolation jump.
 pub const VEL_WINDOW_MS: u64 = 80;
+/// The highest weapon class id the protocol carries (0..=255).
+pub const MAX_WEAPON_ID: u32 = 255;
 
 /// Why the world validator rejected a player input. The server reports the
 /// count for each reason so a small violation count can be explained.
@@ -43,6 +45,7 @@ pub enum InputRejection {
     NonFinite,
     OutOfBounds,
     InvalidSlot,
+    WeaponOutOfRange,
     ImpossibleMove,
 }
 
@@ -255,6 +258,9 @@ impl World {
             return Err(InputRejection::InvalidSlot);
         }
         let extra = state.cloned().unwrap_or_default();
+        if extra.weapon > MAX_WEAPON_ID {
+            return Err(InputRejection::WeaponOutOfRange);
+        }
         let seated_vehicle = self.vehicles.seat_of(slot as u64 + 1);
         let seated_vehicle_position = seated_vehicle
             .and_then(|(vehicle_id, _seat)| self.vehicles.get(vehicle_id))
@@ -629,6 +635,48 @@ impl World {
         }
     }
 
+    /// Protocol 10 state of the built-in world.
+    pub fn raw_state(
+        &self,
+        now_ms: u64,
+        server_ms: u64,
+        world: crate::game_protocol::WorldSnapshot,
+    ) -> crate::proto10::RawState {
+        use crate::proto8::to_game_position;
+        crate::proto10::RawState {
+            tick: self.tick,
+            server_time_ms: server_ms,
+            world,
+            players: self
+                .active
+                .iter()
+                .filter_map(|slot| self.get(*slot))
+                .map(|view| crate::proto10::PlayerState {
+                    id: view.slot as u64 + 1,
+                    name: view.name.as_str().into(),
+                    position: to_game_position(view.pos),
+                    velocity: to_game_position(view.vel),
+                    yaw: view.yaw,
+                    pitch: view.pitch,
+                    health: view.health,
+                    armor: view.armor,
+                    weapon: view.weapon,
+                    flags: view.flags,
+                    vehicle_id: view.vehicle_id,
+                    seat: view.seat,
+                    seq: view.input_seq,
+                    age_ms: view.age_ms(now_ms).min(u16::MAX as u32) as u16,
+                    character_hash: view.character_hash,
+                    model: view.model,
+                    level: 1,
+                    xp: 0,
+                })
+                .collect(),
+            vehicles: self.vehicles.all_snapshots(now_ms),
+            npcs: self.npcs.all_snapshots(server_ms),
+        }
+    }
+
     pub fn snapshot_into(
         &self,
         slot: u32,
@@ -668,6 +716,7 @@ impl World {
     }
 }
 
+#[derive(Default)]
 pub struct Frame {
     pub tick: u64,
     players: Vec<Option<PlayerView>>,
@@ -1110,6 +1159,35 @@ mod tests {
             world.set_input_detail(0, "a", &input(2, 500.0, 0.0), 1010),
             Err(InputRejection::ImpossibleMove)
         );
+    }
+
+    #[test]
+    fn weapon_id_above_255_is_rejected() {
+        let mut world = World::new();
+        let mut state = PlayerState {
+            health: 100.0,
+            armor: 0.0,
+            weapon: 255,
+            vehicle_id: 0,
+            seat: 0,
+            character_hash: 0,
+            model: 0,
+        };
+        assert!(world
+            .set_input_full_detail(0, "a", &input(1, 0.0, 0.0), Some(&state), 1000)
+            .is_ok());
+        assert_eq!(world.get(0).unwrap().weapon, 255);
+        state.weapon = 256;
+        assert_eq!(
+            world.set_input_full_detail(0, "a", &input(2, 0.0, 0.0), Some(&state), 1010),
+            Err(InputRejection::WeaponOutOfRange)
+        );
+        assert_eq!(world.get(0).unwrap().weapon, 255);
+        assert_eq!(
+            world.set_input_full_detail(1, "b", &input(1, 0.0, 0.0), Some(&state), 1000),
+            Err(InputRejection::WeaponOutOfRange)
+        );
+        assert!(world.get(1).is_none());
     }
 
     #[test]

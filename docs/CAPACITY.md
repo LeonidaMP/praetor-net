@@ -39,6 +39,64 @@ process and is the source for the delivered snapshot rate.
 
 ## Results
 
+### Game protocol at 8,000 players on one PC (2026-12-16)
+
+State wire 10, 80 m / 24 entities, 10 inputs/s per client, 120 s steady, one
+Windows PC (32 logical cores) for the server and all bots over loopback.
+
+| Run | Snapshot threads | In sync | Median / p05 | Errors | Pass p95 | Server CPU | Out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bots only | 16 | 8,000 / 8,000 | 19.55 / 19.51 Hz | 0 | 18 ms | 4.2 cores | 275 Mbit/s |
+| Bots only | 8 | 8,000 / 8,000 | 19.88 / 19.78 Hz | 0 | 23 ms | 2.9 cores | 284 Mbit/s |
+| Bots, two real LARP clients and Lua/JS scripts | 16 | 8,000 / 8,000 | 17.63 / 17.33 Hz | 0 | 27 ms | 4.3 cores | 104 Mbit/s |
+
+Both game clients passed their shared-population test and never lost the server.
+In the third run all 8,000 bots joined at once while two games used the same
+processor: the packet loop stood still once for 4.5 s during that join and
+dropped 859,140 inputs (the bots send them again ten times a second). Nobody was
+disconnected.
+
+Before the same day's changes the first two runs gave 17.4 and 14.6 Hz (p05), and
+the third left 47 bots out and reached 13.6 Hz. What changed: server scripts no
+longer hold up joins and ticks, the snapshot threads share the work in small
+portions, and packets are sealed with the plain Poly1305 (see "Build flags" in
+the README).
+
+Reports: `benchmarks/game-8k-16t-*.json`, `benchmarks/game-8k-8t-*.json`,
+`benchmarks/game-8k-two-games-load.json`.
+
+What this does not show: a public network, 8,000 real players (each sends an
+outfit that goes to everyone, bots do not), protocol 9 clients (they cost
+several times more) or the wider view of the public servers (350 m / 64).
+
+### Game protocol after the 2,048 cap (2026-12-16)
+
+`--sessions` now goes up to 8,192 in game mode. These runs show where the server
+itself was in the way, and what is left. They are **not** a capacity figure: the
+server and all bots shared one 2-core Linux machine over loopback.
+
+| Run | Before | Now |
+| --- | ---: | ---: |
+| 8,000 clients, 350 m / 64: in sync | 7,101, the rest never | 8,000 after 3 to 8 s |
+| 8,000 clients, 80 m / 24, 10 Hz asked: median rate | refused | 6.0 Hz |
+| 2,000 clients, 250 m / 48: median rate | 15.3 Hz | 19.9 Hz |
+| 2,000 clients, Linux default socket buffer: inputs lost | 28% to 30% | 0.4% |
+| 2,000 clients, 350 m / 64, all protocol 10 | | 18.8 Hz |
+| 2,000 clients, 350 m / 64, half on protocol 9 | | 12.0 Hz for everyone |
+
+What was in the way:
+
+* **The receive path.** The packet loop received, and also built snapshots. All
+  that arrived during a snapshot pass had to fit the kernel's socket buffer,
+  208 KB on a default Linux. At 8,000 clients 73% of all packets were lost, at
+  2,000 clients almost a third. A thread of its own now receives
+  (`recv_dropped`, `recv_queue_peak` in the status line).
+* **The join.** One join built the Welcome again for every player and vehicle that
+  did not fit, copied every player for the scripts, and lower-cased every online
+  name. The client's repeated confirms then asked for more Welcomes.
+* **Protocol 9 clients** cost several times more than protocol 10 clients, and the
+  snapshot pass is shared: a server full of old clients is slow for everyone.
+
 ### Current build: 8,192 with cookies, rekey and delta snapshots
 
 ```text

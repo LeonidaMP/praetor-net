@@ -23,6 +23,11 @@ multi-shard test (cells, handoff, ghosts, exactly-once edge events).
 | [`mixed-8k-9e16t-load.json`](mixed-8k-9e16t-load.json) | 8k mixed, 9 entities, 16 threads: 15.43 Hz |
 | [`mixed-8k-10e16t-load.json`](mixed-8k-10e16t-load.json) | 8k mixed, 10 entities, 16 threads: 9.01 Hz |
 | [`mixed-8k-24e8t-load.json`](mixed-8k-24e8t-load.json) | 8k mixed, 24 entities, 8 threads: 3,082 synced |
+| [`crowd40-v9-load.json`](crowd40-v9-load.json), [`crowd40-v9-server.json`](crowd40-v9-server.json) | Crowd40 baseline, 5 min: v0.10.0 server before protocol 10, 2-core Linux loopback |
+| [`crowd40-v10-load.json`](crowd40-v10-load.json), [`crowd40-v10-server.json`](crowd40-v10-server.json) | The same scene and machine on the protocol 10 state wire |
+| [`crowd40-mixed-load.json`](crowd40-mixed-load.json), [`crowd40-mixed-server.json`](crowd40-mixed-server.json) | The same scene with 20 protocol 9 and 20 protocol 10 clients on one server |
+| [`game-2k-v10-load.json`](game-2k-v10-load.json), [`game-2k-v10-server.json`](game-2k-v10-server.json) | 2,000 game clients, 48 entities, 250 m, same 2-core machine: 19.9 Hz |
+| [`game-8k-v10-load.json`](game-8k-v10-load.json), [`game-8k-v10-server.json`](game-8k-v10-server.json) | 8,000 game clients, 24 entities, 80 m, same 2-core machine: all in sync after 3.3 s, 6 Hz (the machine is the limit) |
 
 ## Load report fields
 
@@ -32,6 +37,11 @@ when the client sends its init and stops at the first Welcome the load loop
 reads, so the wait for the next tick is included. `rtt_p50_ms` is the median
 RTT, and `snapshot_hz_p50` is the median per-client snapshot rate (the mean is
 `snapshot_hz`).
+
+`state_wire` is 10 unless every client used protocol 9. `--v9-clients N` makes N
+of the game clients join with protocol 9; a mixed run reports
+`snapshot_hz_p50_v9` and `snapshot_hz_p50_v10`. In the server report,
+`recv_dropped` counts datagrams the server had to refuse because it was behind.
 
 ## Run
 

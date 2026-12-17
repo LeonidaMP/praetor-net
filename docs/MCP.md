@@ -56,7 +56,7 @@ pnet-server serve --admin-bind 127.0.0.1 --admin-port 39002
 ```
 
 Set `--max-players` to the shard's configured `--sessions` value. The default
-is 2048. The guard uses this value for its capacity finding.
+is 8192, the most a shard can have. The guard uses this value for its capacity finding.
 
 Use `--read-only` for an observer or an AI agent that should only inspect the
 shard. The tool catalog then contains only read-only tools:

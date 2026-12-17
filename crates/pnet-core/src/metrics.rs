@@ -31,12 +31,20 @@ pub struct Metrics {
     pub violations: AtomicU64,
     pub send_errors: AtomicU64,
     pub recv_errors: AtomicU64,
+    pub recv_dropped: AtomicU64,
     pub reliable_sent: AtomicU64,
     pub reliable_retransmits: AtomicU64,
     pub world_players: AtomicU64,
     pub tick: AtomicU64,
     pub snapshot_pass_last_ms: AtomicU64,
     pub snapshot_pass_max_ms: AtomicU64,
+    pub snapshot_pass_p95_us: AtomicU64,
+    pub state10_sessions: AtomicU64,
+    pub state10_keyframes: AtomicU64,
+    pub state10_deltas: AtomicU64,
+    pub state10_key_resends: AtomicU64,
+    pub state10_nacks: AtomicU64,
+    pub state10_bytes: AtomicU64,
     pub loop_lag_max_ms: AtomicU64,
     pub flow_paced: AtomicU64,
     /// Fixed point: percent times 100.
@@ -124,6 +132,11 @@ impl Metrics {
             ),
             (send_errors, "send_errors", "Send errors."),
             (recv_errors, "recv_errors", "Receive errors."),
+            (
+                recv_dropped,
+                "recv_dropped",
+                "Datagrams refused because the packet loop was behind."
+            ),
             (reliable_sent, "reliable_sent", "Reliable frames enqueued."),
             (
                 reliable_retransmits,
@@ -145,6 +158,41 @@ impl Metrics {
                 snapshot_pass_max_ms,
                 "snapshot_pass_max_ms",
                 "Maximum snapshot pass duration."
+            ),
+            (
+                snapshot_pass_p95_us,
+                "snapshot_pass_p95_us",
+                "95th percentile snapshot pass duration, microseconds."
+            ),
+            (
+                state10_sessions,
+                "state10_sessions",
+                "Players on the protocol 10 state wire."
+            ),
+            (
+                state10_keyframes,
+                "state10_keyframes",
+                "Protocol 10 keyframes sent."
+            ),
+            (
+                state10_deltas,
+                "state10_deltas",
+                "Protocol 10 delta frames sent."
+            ),
+            (
+                state10_key_resends,
+                "state10_key_resends",
+                "Keyframes repeated because no ACK arrived in time."
+            ),
+            (
+                state10_nacks,
+                "state10_nacks",
+                "Keyframes a client reported as missing."
+            ),
+            (
+                state10_bytes,
+                "state10_bytes",
+                "Protocol 10 state bytes before encryption."
             ),
             (
                 loop_lag_max_ms,

@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ use pnet_core::client::{Client, ClientEvent, Protocol};
 use pnet_core::proto::Input;
 use pnet_core::view::{Hist, ViewStats};
 use serde::Serialize;
+
+mod crowd;
+
+use crowd::{Checked, CrowdBot};
 
 #[derive(Parser)]
 #[command(
@@ -40,6 +44,21 @@ struct Cli {
     seconds: u64,
     #[arg(long, default_value = "compact")]
     protocol: String,
+    /// grid (walkers on a 20 m grid) or crowd40 (the fixed gate scene of
+    /// docs/CAPACITY.md; needs --protocol game --clients 40).
+    #[arg(long, default_value = "grid")]
+    scene: String,
+    /// How many of the game clients join with protocol 9; the others use 10.
+    /// Give the --clients number for a protocol 9 run, or less for a mixed one.
+    #[arg(long, default_value_t = 0)]
+    v9_clients: usize,
+    /// Measure rates and bytes only after every client is in sync; --seconds
+    /// then counts from that moment. Without it the join ramp is included.
+    #[arg(long)]
+    steady: bool,
+    /// Longest join ramp --steady waits for.
+    #[arg(long, default_value_t = 90)]
+    ramp_seconds: u64,
     /// Input samples per second per client.
     #[arg(long, default_value_t = 10)]
     rate: u64,
@@ -299,7 +318,69 @@ struct Live {
     peers: AtomicU64,
     snapshots: AtomicU64,
     inputs: AtomicU64,
+    /// Clients whose scene is complete (synced, and crowd claims answered).
+    ready: AtomicU64,
+    /// PHASE_*: the main thread moves every worker through the run together.
+    phase: AtomicU8,
     transfers: AtomicU64,
+}
+
+const PHASE_RAMP: u8 = 0;
+const PHASE_MEASURE: u8 = 1;
+const PHASE_DONE: u8 = 2;
+
+/// Client counters at the start of the measured window.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    snapshots: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    state_bytes: u64,
+    npc_batch_bytes: u64,
+    nacks: u64,
+    keyframes: u64,
+    deltas: u64,
+    stale: u64,
+    missing_key: u64,
+    malformed: u64,
+}
+
+impl Mark {
+    fn of(client: &Client) -> Self {
+        let decoder = client
+            .state_decoder()
+            .map(|decoder| decoder.stats)
+            .unwrap_or_default();
+        Self {
+            snapshots: client.snapshots + client.snapshots8,
+            bytes_in: client.bytes_in,
+            bytes_out: client.bytes_out,
+            state_bytes: client.state_bytes,
+            npc_batch_bytes: client.npc_batch_bytes,
+            nacks: client.snapshot_nacks,
+            keyframes: decoder.keyframes,
+            deltas: decoder.deltas,
+            stale: decoder.stale,
+            missing_key: decoder.missing_key,
+            malformed: decoder.malformed,
+        }
+    }
+
+    fn fold(self, other: Self, op: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            snapshots: op(self.snapshots, other.snapshots),
+            bytes_in: op(self.bytes_in, other.bytes_in),
+            bytes_out: op(self.bytes_out, other.bytes_out),
+            state_bytes: op(self.state_bytes, other.state_bytes),
+            npc_batch_bytes: op(self.npc_batch_bytes, other.npc_batch_bytes),
+            nacks: op(self.nacks, other.nacks),
+            keyframes: op(self.keyframes, other.keyframes),
+            deltas: op(self.deltas, other.deltas),
+            stale: op(self.stale, other.stale),
+            missing_key: op(self.missing_key, other.missing_key),
+            malformed: op(self.malformed, other.malformed),
+        }
+    }
 }
 
 /// A transfer in progress: the new session, then the claim.
@@ -313,6 +394,15 @@ struct NextHop {
 struct Bot {
     client: Client,
     next: Option<NextHop>,
+    v9: bool,
+    crowd: Option<CrowdBot>,
+    mark: Mark,
+    /// Received in the window on shards this bot has left.
+    carried: Mark,
+    /// Last state this bot received, and the longest wait between two.
+    last_state_ms: u64,
+    last_count: u64,
+    longest_gap_ms: u64,
     seq: u32,
     motion: Motion,
     transfers: u32,
@@ -325,6 +415,39 @@ struct Bot {
     ever_peer: bool,
     handshake_started: Instant,
     handshake_ms: Option<u32>,
+}
+
+impl Bot {
+    fn ready(&self) -> bool {
+        self.ever_synced && self.crowd.as_ref().map_or(true, CrowdBot::ready)
+    }
+
+    fn log_if_not_ready(&self) {
+        if self.ready() {
+            return;
+        }
+        let client = &self.client;
+        eprintln!(
+            "not ready: {} connected={} welcomed={} failed={:?} player={} synced={} snapshots={} \
+             inputs={} reliable_in={} rtt={}ms sent={:?} echo={:?} {}",
+            client.label(),
+            client.connected,
+            client.welcomed,
+            client.fail_reason,
+            client.player_id,
+            self.ever_synced,
+            client.snapshots + client.snapshots8,
+            client.inputs_sent,
+            client.reliable_in,
+            client.rtt_ms,
+            client.last_sent_input,
+            client.self_pos,
+            self.crowd
+                .as_ref()
+                .map(CrowdBot::waiting_for)
+                .unwrap_or_default(),
+        );
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -372,6 +495,42 @@ struct LoadReport {
     sim_jitter_ms: u32,
     wan_dropped: u64,
     wan_delayed: u64,
+    scene: String,
+    /// The state wire the clients asked for: 9 or 10 (0 in compact mode).
+    state_wire: u16,
+    /// Clients on protocol 9. In a mixed run the next two show each side.
+    v9_clients: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_hz_p50_v9: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_hz_p50_v10: Option<f64>,
+    /// True when the numbers below cover only the window after the join ramp.
+    steady: bool,
+    ramp_ms: u64,
+    window_seconds: f64,
+    /// UDP payload received per delivered snapshot, everything included.
+    wire_bytes_per_snapshot: f64,
+    down_kbps_per_client: f64,
+    up_kbps_per_client: f64,
+    /// Decrypted game state per delivered snapshot (NPC batches included).
+    state_bytes_per_snapshot: f64,
+    npc_batch_bytes: u64,
+    keyframes: u64,
+    deltas: u64,
+    nacks: u64,
+    stale_frames: u64,
+    missing_key_frames: u64,
+    malformed_frames: u64,
+    /// Longest time a client went without a new state: median and worst client.
+    longest_gap_ms_p50: u64,
+    longest_gap_ms_max: u64,
+    /// crowd40 truth check: entities shown, entities off their path, entities
+    /// missing, and the age of shown player positions on arrival.
+    checked_entities: u64,
+    wrong_entities: u64,
+    missing_entities: u64,
+    shown_age_ms_p50: u32,
+    shown_age_ms_p95: u32,
     /// Prioritized snapshots: what the players would see.
     priority: bool,
     view: Option<ViewSummary>,
@@ -476,6 +635,18 @@ fn main() -> Result<()> {
     if cli.min_sync_pct > 100.0 {
         bail!("--min-sync-pct must be 0..=100, got {}", cli.min_sync_pct);
     }
+    let crowd = match cli.scene.as_str() {
+        "grid" => false,
+        "crowd40" => true,
+        other => bail!("unknown --scene '{other}' (grid|crowd40)"),
+    };
+    if crowd && (protocol != Protocol::Game || cli.clients != crowd::CLIENTS) {
+        bail!("--scene crowd40 is fixed: use --protocol game --clients 40");
+    }
+    if cli.v9_clients > 0 && protocol != Protocol::Game {
+        bail!("--v9-clients needs --protocol game");
+    }
+    let v9_clients = cli.v9_clients.min(cli.clients);
     let pk = pnet_core::crypto::load_public(&cli.public_key)?;
     let server: SocketAddr = cli
         .server
@@ -496,7 +667,10 @@ fn main() -> Result<()> {
         pk,
         server,
         protocol,
-        seconds: cli.seconds,
+        crowd,
+        steady: cli.steady,
+        clients: cli.clients,
+        v9_clients,
         rate: cli.rate,
         base,
         rem,
@@ -543,8 +717,30 @@ fn main() -> Result<()> {
             })
         );
     }
-    while started.elapsed() < Duration::from_secs(cli.seconds) {
-        thread::sleep(Duration::from_millis(1000));
+    // Without --steady the window is the whole run, join ramp included.
+    let mut window = started;
+    let mut synced_in_time = true;
+    if cli.steady {
+        while live.ready.load(Ordering::Relaxed) < cli.clients as u64 {
+            if started.elapsed() >= Duration::from_secs(cli.ramp_seconds) {
+                eprintln!(
+                    "ramp: only {} of {} clients ready after {} s; measuring anyway",
+                    live.ready.load(Ordering::Relaxed),
+                    cli.clients,
+                    cli.ramp_seconds
+                );
+                synced_in_time = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        window = Instant::now();
+    }
+    let ramp_ms = started.elapsed().as_millis() as u64;
+    live.phase.store(PHASE_MEASURE, Ordering::SeqCst);
+    while window.elapsed() < Duration::from_secs(cli.seconds) {
+        let left = Duration::from_secs(cli.seconds).saturating_sub(window.elapsed());
+        thread::sleep(left.min(Duration::from_millis(1000)));
         if !cli.quiet {
             println!(
                 "{}",
@@ -563,7 +759,22 @@ fn main() -> Result<()> {
         }
     }
 
+    live.phase.store(PHASE_DONE, Ordering::SeqCst);
+    let window_seconds = window.elapsed().as_secs_f64().max(0.001);
+
     let mut report = LoadReport {
+        scene: cli.scene.clone(),
+        state_wire: match protocol {
+            Protocol::Compact => 0,
+            Protocol::Game if v9_clients == cli.clients => {
+                pnet_core::game_protocol::PROTOCOL_VERSION
+            }
+            Protocol::Game => pnet_core::proto10::STATE10_VERSION,
+        },
+        v9_clients,
+        steady: cli.steady && synced_in_time,
+        ramp_ms,
+        window_seconds,
         protocol: cli.protocol.clone(),
         version: pnet_core::VERSION.into(),
         clients_requested: cli.clients,
@@ -580,7 +791,11 @@ fn main() -> Result<()> {
     };
     let mut rtts = Vec::new();
     let mut handshakes = Vec::new();
-    let mut per_client_snapshots = Vec::new();
+    let mut v9_snapshots = Vec::new();
+    let mut v10_snapshots = Vec::new();
+    let mut total = Mark::default();
+    let mut gaps = Vec::new();
+    let mut ages = Vec::new();
     let mut view = ViewStats::default();
     let mut transfer_ms = Hist::default();
     for worker in workers {
@@ -597,7 +812,6 @@ fn main() -> Result<()> {
         report.wan_delayed += result.wan_delayed;
         rtts.extend(result.rtts);
         handshakes.extend(result.handshakes);
-        per_client_snapshots.extend(result.snapshots_per_client);
         view.merge(&result.view);
         transfer_ms.merge(&result.transfer_ms);
         report.transfers += result.transfers;
@@ -605,6 +819,38 @@ fn main() -> Result<()> {
         for (shard, count) in result.bots_per_shard {
             *report.bots_per_shard.entry(shard).or_default() += count;
         }
+        v9_snapshots.extend(result.v9_snapshots);
+        v10_snapshots.extend(result.v10_snapshots);
+        total = total.fold(result.window, |a, b| a + b);
+        gaps.extend(result.longest_gaps_ms);
+        ages.extend(result.checked.ages_ms);
+        report.checked_entities += result.checked.entities;
+        report.wrong_entities += result.checked.wrong;
+        report.missing_entities += result.checked.missing;
+    }
+    let clients = report.clients_created.max(1) as f64;
+    let snapshots = total.snapshots.max(1) as f64;
+    report.wire_bytes_per_snapshot = total.bytes_in as f64 / snapshots;
+    report.state_bytes_per_snapshot =
+        (total.state_bytes + total.npc_batch_bytes) as f64 / snapshots;
+    report.down_kbps_per_client = total.bytes_in as f64 * 8.0 / 1000.0 / window_seconds / clients;
+    report.up_kbps_per_client = total.bytes_out as f64 * 8.0 / 1000.0 / window_seconds / clients;
+    report.npc_batch_bytes = total.npc_batch_bytes;
+    report.keyframes = total.keyframes;
+    report.deltas = total.deltas;
+    report.nacks = total.nacks;
+    report.stale_frames = total.stale;
+    report.missing_key_frames = total.missing_key;
+    report.malformed_frames = total.malformed;
+    gaps.sort_unstable();
+    if let Some(worst) = gaps.last() {
+        report.longest_gap_ms_max = *worst;
+        report.longest_gap_ms_p50 = gaps[gaps.len() / 2];
+    }
+    ages.sort_unstable();
+    if !ages.is_empty() {
+        report.shown_age_ms_p50 = ages[ages.len() / 2];
+        report.shown_age_ms_p95 = ages[(ages.len() * 95 / 100).min(ages.len() - 1)];
     }
     report.priority = cli.priority;
     if cli.priority {
@@ -630,9 +876,17 @@ fn main() -> Result<()> {
             handshakes[(handshakes.len() * 95 / 100).min(handshakes.len() - 1)];
         report.handshake_max_ms = handshakes[handshakes.len() - 1];
     }
-    let seconds = cli.seconds.max(1) as f64;
-    report.snapshot_hz =
-        report.total_snapshots as f64 / report.clients_created.max(1) as f64 / seconds;
+    let seconds = window_seconds;
+    let mut per_client_snapshots = [v9_snapshots.as_slice(), v10_snapshots.as_slice()].concat();
+    if v9_clients > 0 && v9_clients < cli.clients {
+        let median = |mut counts: Vec<u64>| {
+            counts.sort_unstable();
+            counts.get(counts.len() / 2).map(|count| *count as f64 / seconds)
+        };
+        report.snapshot_hz_p50_v9 = median(v9_snapshots);
+        report.snapshot_hz_p50_v10 = median(v10_snapshots);
+    }
+    report.snapshot_hz = total.snapshots as f64 / clients / seconds;
     if !per_client_snapshots.is_empty() {
         per_client_snapshots.sort_unstable();
         let len = per_client_snapshots.len();
@@ -655,7 +909,10 @@ fn main() -> Result<()> {
         && report.synced * 100 >= created * 95
         && report.synced as f64 * 100.0 >= requested as f64 * cli.min_sync_pct
         && report.snapshot_hz >= cli.min_hz
-        && report.snapshot_hz_p05 >= cli.min_hz;
+        && report.snapshot_hz_p05 >= cli.min_hz
+        && (!cli.steady || synced_in_time)
+        && report.wrong_entities == 0
+        && report.malformed_frames == 0;
     report.passed = ok;
 
     let text = serde_json::to_string_pretty(&report)?;
@@ -686,7 +943,10 @@ struct Config {
     pk: Vec<u8>,
     server: SocketAddr,
     protocol: Protocol,
-    seconds: u64,
+    crowd: bool,
+    steady: bool,
+    clients: usize,
+    v9_clients: usize,
     rate: u64,
     base: usize,
     rem: usize,
@@ -719,7 +979,13 @@ struct ThreadResult {
     wan_delayed: u64,
     rtts: Vec<u32>,
     handshakes: Vec<u32>,
-    snapshots_per_client: Vec<u64>,
+    /// Counters over the measured window.
+    v9_snapshots: Vec<u64>,
+    /// Protocol 10 clients, and every client of a compact run.
+    v10_snapshots: Vec<u64>,
+    window: Mark,
+    longest_gaps_ms: Vec<u64>,
+    checked: Checked,
 }
 
 fn run_thread(
@@ -758,9 +1024,20 @@ fn run_thread(
                 let handshake_started = Instant::now();
                 client.set_wan(cfg.loss_pct, cfg.jitter_ms);
                 client.set_priority(cfg.priority);
+                // Spread evenly, so both sides see the same mix of the scene.
+                let v9 = (global + 1) * cfg.v9_clients / cfg.clients
+                    != global * cfg.v9_clients / cfg.clients;
+                client.set_state_v10(cfg.protocol == Protocol::Game && !v9);
                 bots.push(Bot {
                     client,
                     next: None,
+                    v9,
+                    crowd: cfg.crowd.then(|| CrowdBot::new(global)),
+                    mark: Mark::default(),
+                    carried: Mark::default(),
+                    last_state_ms: 0,
+                    last_count: 0,
+                    longest_gap_ms: 0,
                     seq: 0,
                     motion,
                     transfers: 0,
@@ -788,11 +1065,49 @@ fn run_thread(
     let mut last_connected = 0u64;
     let mut last_synced = 0u64;
     let mut last_peers = 0u64;
+    let mut last_ready = 0u64;
+    let mut phase = PHASE_RAMP;
 
-    while start.elapsed() < Duration::from_secs(cfg.seconds) {
+    loop {
         let now = start.elapsed().as_millis() as u64;
+        let current = live.phase.load(Ordering::SeqCst);
+        if phase == PHASE_RAMP && current != PHASE_RAMP {
+            phase = PHASE_MEASURE;
+            for bot in &mut bots {
+                if cfg.steady {
+                    bot.log_if_not_ready();
+                }
+                // A run without --steady starts here at zero.
+                bot.mark = Mark::of(&bot.client);
+                bot.last_state_ms = now;
+                bot.longest_gap_ms = 0;
+            }
+        }
+        if current == PHASE_DONE {
+            break;
+        }
         for bot in &mut bots {
-            let _ = bot.client.tick(now);
+            let events = bot.client.tick(now);
+            let count = bot.client.snapshots + bot.client.snapshots8;
+            if count != bot.last_count {
+                bot.last_count = count;
+                bot.longest_gap_ms = bot
+                    .longest_gap_ms
+                    .max(now.saturating_sub(bot.last_state_ms));
+                bot.last_state_ms = now;
+            }
+            if let Some(crowd) = bot.crowd.as_mut() {
+                let t = now as f32 / 1000.0;
+                for event in &events {
+                    crowd.on_event(event);
+                    if phase == PHASE_MEASURE {
+                        result.checked.event(event, crowd, t);
+                    }
+                }
+                if bot.client.welcomed {
+                    crowd.drive(&mut bot.client, now, cfg.rate);
+                }
+            }
             // A transfer order may arrive on the current session at any time,
             // including in the same tick as the claim answer that made it
             // current: take it from the client, not from this tick's events.
@@ -850,6 +1165,12 @@ fn run_thread(
                     result.view.merge(&bot.client.view.stats);
                     bot.snapshots_before += bot.client.snapshots + bot.client.snapshots8;
                     bot.inputs_before += bot.client.inputs_sent;
+                    // The new session counts from zero: keep what this one
+                    // received in the measured window.
+                    let used = Mark::of(&bot.client).fold(bot.mark, u64::saturating_sub);
+                    bot.carried = bot.carried.fold(used, |a, b| a + b);
+                    bot.mark = Mark::default();
+                    bot.last_count = 0;
                     bot.client = hop.client;
                     bot.transfers += 1;
                     live.transfers.fetch_add(1, Ordering::Relaxed);
@@ -868,7 +1189,7 @@ fn run_thread(
                         .min(u32::MAX as u128) as u32,
                 );
             }
-            if bot.client.welcomed && now >= bot.next_send_ms {
+            if bot.crowd.is_none() && bot.client.welcomed && now >= bot.next_send_ms {
                 bot.seq = bot.seq.wrapping_add(1);
                 let t = now as f32 / 1000.0;
                 let (x, z, yaw) = bot.motion.at(t);
@@ -908,6 +1229,10 @@ fn run_thread(
             let welcomed = bots.iter().filter(|b| b.client.welcomed).count() as u64;
             let synced = bots.iter().filter(|b| b.ever_synced).count() as u64;
             let peers = bots.iter().filter(|b| b.ever_peer).count() as u64;
+            let ready = bots.iter().filter(|b| b.ready()).count() as u64;
+            live.ready
+                .fetch_add(ready.saturating_sub(last_ready), Ordering::Relaxed);
+            last_ready = last_ready.max(ready);
             let snapshots = bots
                 .iter()
                 .map(|b| b.snapshots_before + b.client.snapshots + b.client.snapshots8)
@@ -938,6 +1263,7 @@ fn run_thread(
         thread::sleep(Duration::from_millis(20));
     }
 
+    let end = start.elapsed().as_millis() as u64;
     for bot in &bots {
         result.view.merge(&bot.client.view.stats);
         result.transfers += bot.transfers as u64;
@@ -946,6 +1272,20 @@ fn run_thread(
             .bots_per_shard
             .entry(bot.client.server.to_string())
             .or_default() += 1;
+        let used = Mark::of(&bot.client)
+            .fold(bot.mark, u64::saturating_sub)
+            .fold(bot.carried, |a, b| a + b);
+        result.window = result.window.fold(used, |a, b| a + b);
+        // A client that went silent shows up here, not as a missing sample.
+        result.longest_gaps_ms.push(
+            bot.longest_gap_ms
+                .max(end.saturating_sub(bot.last_state_ms)),
+        );
+        if bot.v9 {
+            result.v9_snapshots.push(used.snapshots);
+        } else {
+            result.v10_snapshots.push(used.snapshots);
+        }
         if bot.client.connected {
             result.connected += 1;
         }
@@ -958,10 +1298,8 @@ fn run_thread(
         if bot.ever_peer {
             result.saw_peers += 1;
         }
-        let snapshots = bot.snapshots_before + bot.client.snapshots + bot.client.snapshots8;
-        result.snapshots += snapshots;
+        result.snapshots += bot.snapshots_before + bot.client.snapshots + bot.client.snapshots8;
         result.inputs += bot.inputs_before + bot.client.inputs_sent;
-        result.snapshots_per_client.push(snapshots);
         if let Some(ms) = bot.handshake_ms {
             result.handshakes.push(ms);
         }

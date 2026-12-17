@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -15,6 +16,7 @@ use crate::packet::{
     RxKey, TxKey, HDR, TYPE_DATA, TYPE_PATH_CHALLENGE, TYPE_PATH_RESPONSE, TYPE_REL, TYPE_REL_ACK,
 };
 use crate::proto::{self, DeltaSnapshot, Input, PFrame, Snapshot, Welcome};
+use crate::proto10::{self, ClientState, StateDecoder};
 use crate::proto8;
 use crate::session::{
     decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, ReliableRx, ReliableTx,
@@ -54,6 +56,12 @@ pub enum ClientEvent {
         kind: u8,
         data: Vec<u8>,
     },
+    /// New protocol 10 state. `npcs` says that this frame carried the NPCs;
+    /// otherwise the NPC list is the one already reported.
+    State {
+        state: Arc<ClientState>,
+        npcs: bool,
+    },
     Rtt(u32),
     Failed(String),
     /// The server moved this player's authority to another shard. Connect
@@ -62,6 +70,10 @@ pub enum ClientEvent {
     /// The answer to a claim: 0 claimed, 1 unknown or expired, 2 bad secret.
     Claimed(u8),
 }
+
+/// A join without an answer after this long has failed. The server forgets an
+/// unfinished handshake after 10 s.
+pub const JOIN_TIMEOUT_MS: u64 = 12_000;
 
 pub struct Client {
     pub socket: UdpSocket,
@@ -115,6 +127,12 @@ pub struct Client {
     /// creates a second player for this session.
     pub claim_pending: bool,
     pub claim_status: Option<u8>,
+    /// Game state bytes after decryption: protocol 9 `Snapshot` and
+    /// `NpcSnapshot` messages, or protocol 10 state frames.
+    pub state_bytes: u64,
+    pub npc_batch_bytes: u64,
+    /// Protocol 10 decoder. `None` speaks protocol 9.
+    state10: Option<StateDecoder>,
 
     tx: Option<TxKey>,
     rx: Option<RxKey>,
@@ -128,7 +146,9 @@ pub struct Client {
     ping_sent_ms: u64,
     rel_tx: ReliableTx,
     rel_rx: ReliableRx,
+    session_token: String,
     hello_sent: bool,
+    connected_ms: u64,
     label: String,
     last_tick_ms: u64,
     frag_msg: u32,
@@ -234,6 +254,9 @@ impl Client {
             transfer: None,
             claim_pending: false,
             claim_status: None,
+            state_bytes: 0,
+            npc_batch_bytes: 0,
+            state10: None,
             tx: None,
             rx: None,
             handshake: Some(hs),
@@ -246,7 +269,9 @@ impl Client {
             ping_sent_ms: 0,
             rel_tx: ReliableTx::default(),
             rel_rx: ReliableRx::default(),
+            session_token: String::new(),
             hello_sent: false,
+            connected_ms: 0,
             label,
             last_tick_ms: 0,
             frag_msg: 1,
@@ -273,6 +298,17 @@ impl Client {
         self.claim_pending = true;
         self.claim_status = None;
         self.send_reliable(proto::KIND_CLAIM, &body, self.last_tick_ms);
+    }
+
+    /// Ask for the protocol 10 state wire. Call it before the first `tick`:
+    /// the version goes out with the Hello.
+    pub fn set_state_v10(&mut self, enabled: bool) {
+        self.state10 = enabled.then(StateDecoder::default);
+    }
+
+    /// The protocol 10 decoder, for its counters and the latest state.
+    pub fn state_decoder(&self) -> Option<&StateDecoder> {
+        self.state10.as_ref()
     }
 
     pub fn label(&self) -> &str {
@@ -372,6 +408,23 @@ impl Client {
             }
         }
         self.drain(now_ms, &mut events);
+        if self.failed {
+            return events;
+        }
+        // Nothing tells a client that its session is gone: the server ignores
+        // packets it has no keys for. Say so here, so the game connects again
+        // instead of waiting for an answer that cannot come.
+        if self.connected
+            && !self.welcomed
+            && now_ms.saturating_sub(self.connected_ms) > JOIN_TIMEOUT_MS
+        {
+            self.fail("the server did not answer the join".into(), &mut events);
+            return events;
+        }
+        if self.rel_tx.stalled(now_ms) {
+            self.fail("the server stopped confirming messages".into(), &mut events);
+            return events;
+        }
         self.flush_reliable(now_ms);
         if !self.frags.is_empty() {
             self.frags
@@ -488,6 +541,7 @@ impl Client {
                     self.rx = Some(RxKey::new(&keys.s2c, DIR_S2C));
                     self.conn = conn;
                     self.connected = true;
+                    self.connected_ms = now_ms;
                     self.bad_accepts = 0;
                     self.bad_rejects = 0;
                     self.handshake = None;
@@ -500,7 +554,13 @@ impl Client {
                     self.bytes_out += confirm.len() as u64;
                     if self.protocol == Protocol::Game && !self.hello_sent {
                         self.hello_sent = true;
-                        let hello = proto8::hello(&self.name);
+                        let version = if self.state10.is_some() {
+                            proto10::STATE10_VERSION
+                        } else {
+                            proto8::PROTOCOL_VERSION
+                        };
+                        let hello =
+                            proto8::hello_with_version(version, &self.name, &self.session_token);
                         self.send_reliable(proto::KIND_HELLO8, &hello, now_ms);
                     }
                 }
@@ -636,7 +696,8 @@ impl Client {
                     }
                 }
             }
-            proto::KIND_SNAPSHOT_P => match PFrame::decode(body) {
+            // The same number is a state keyframe in the game protocol.
+            proto::KIND_SNAPSHOT_P if self.state10.is_none() => match PFrame::decode(body) {
                 Ok(frame) => match self.view.apply(&frame) {
                     Applied::Ok => {
                         self.pframes += 1;
@@ -688,6 +749,7 @@ impl Client {
                         return;
                     }
                     self.snapshots8 += 1;
+                    self.state_bytes += body.len() as u64;
                     events.push(ClientEvent::App {
                         kind: proto::KIND_SNAPSHOT8,
                         data: body[1..].to_vec(),
@@ -704,10 +766,19 @@ impl Client {
                     });
                 }
             }
-            proto::KIND_APP8 => events.push(ClientEvent::App {
-                kind: proto::KIND_APP8,
-                data: body[1..].to_vec(),
-            }),
+            proto::KIND_APP8 => {
+                // `ServerMessage::NpcSnapshot` is bincode variant 8.
+                if body[1..].starts_with(&8u32.to_le_bytes()) {
+                    self.npc_batch_bytes += body.len() as u64;
+                }
+                events.push(ClientEvent::App {
+                    kind: proto::KIND_APP8,
+                    data: body[1..].to_vec(),
+                })
+            }
+            proto10::KIND_STATE_KEY | proto10::KIND_STATE_DELTA => {
+                self.handle_state10(body, now_ms, events)
+            }
             proto::KIND_FRAG => self.handle_frag(body, now_ms, events),
             proto::KIND_PONG => {
                 if body.len() >= 13 {
@@ -721,6 +792,43 @@ impl Client {
             }
             _ => {}
         }
+    }
+
+    /// Decode one protocol 10 frame, answer it, and publish the new state. The
+    /// decoder is not reset by a Welcome: state frames are unreliable and can
+    /// arrive before the reliable Welcome does.
+    fn handle_state10(&mut self, body: &[u8], now_ms: u64, events: &mut Vec<ClientEvent>) {
+        let Some(decoder) = self.state10.as_mut() else {
+            return;
+        };
+        self.state_bytes += body.len() as u64;
+        let got = decoder.receive(body, now_ms);
+        let state = decoder.latest().filter(|_| got.applied).cloned();
+        if let Some(number) = got.ack {
+            let ack = proto10::encode_feedback(proto10::KIND_STATE_ACK, number);
+            let _ = self.send_plain(TYPE_DATA, &ack);
+        }
+        if let Some(number) = got.nack {
+            self.snapshot_nacks += 1;
+            let nack = proto10::encode_feedback(proto10::KIND_STATE_NACK, number);
+            let _ = self.send_plain(TYPE_DATA, &nack);
+        }
+        let Some(state) = state else {
+            return;
+        };
+        self.snapshots8 += 1;
+        self.peers_seen = state.players.len() as u32;
+        let me = state
+            .players
+            .binary_search_by_key(&self.player_id, |player| player.id);
+        if let Ok(at) = me {
+            let position = state.players[at].to_snapshot().position;
+            self.self_pos = Some(proto8::from_game_position(position));
+        }
+        events.push(ClientEvent::State {
+            state,
+            npcs: got.npcs,
+        });
     }
 
     fn reset_snapshot_state(&mut self) {
@@ -870,6 +978,18 @@ impl Client {
         let _ = self.send_framed_data(&framed);
     }
 
+    /// Tell the server that this player is leaving. Sent three times because
+    /// nobody stays to repeat a lost one; if all are lost, the server's idle
+    /// timeout still removes the session.
+    pub fn close(&mut self) {
+        if !self.connected || self.failed {
+            return;
+        }
+        for _ in 0..3 {
+            let _ = self.send_plain(TYPE_DATA, &[proto::KIND_BYE]);
+        }
+    }
+
     /// Send one application message on the reliable path (chat, events).
     pub fn send_raw_reliable(&mut self, kind: u8, body: &[u8]) {
         if !self.welcomed || body.len() > crate::session::MAX_RELIABLE_BODY {
@@ -1003,6 +1123,13 @@ impl Client {
             bail!("client failed during handshake");
         }
         Ok(client)
+    }
+
+    /// Account session token sent in the protocol-8 Hello. Leave it empty for
+    /// a server without accounts. This is separate from the signed join token
+    /// used by the encrypted handshake.
+    pub fn set_session_token(&mut self, token: impl Into<String>) {
+        self.session_token = token.into();
     }
 
     pub fn is_live(&self, now_ms: u64) -> bool {

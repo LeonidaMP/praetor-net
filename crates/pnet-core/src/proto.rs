@@ -11,6 +11,9 @@ pub const KIND_INPUT: u8 = 0;
 pub const KIND_SNAPSHOT: u8 = 1;
 pub const KIND_WELCOME: u8 = 2;
 pub const KIND_EVENT: u8 = 3;
+/// Client to server: the player quit. Without it the server keeps the player in
+/// the world until the idle timeout. A server that does not know it ignores it.
+pub const KIND_BYE: u8 = 4;
 pub const KIND_HELLO8: u8 = 7;
 pub const KIND_PLAYER8: u8 = 8;
 pub const KIND_SNAPSHOT8: u8 = 9;

@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
-/// Thirty days. The launcher refreshes the token when it joins, so an active
-/// player never hits the expiry; an unused link can be re-created.
+/// Thirty days. The launcher checks and extends the token when it joins or
+/// opens the companion, so an active player never hits the expiry.
 pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_USERNAME: usize = 32;
 const MAX_DISPLAY_NAME: usize = 48;
@@ -44,8 +44,8 @@ struct CachedSession {
 }
 
 /// Token verification without a database query. The game server loads every
-/// unexpired session at startup; register, login and refresh update the same
-/// cache, so a join never touches MariaDB.
+/// unexpired session at startup; register, login, check and refresh update the
+/// same cache, so a join never touches MariaDB.
 #[derive(Default)]
 pub struct SessionCache {
     entries: HashMap<String, CachedSession>,
@@ -227,6 +227,31 @@ pub fn verify(database: &Database, token: &str) -> Result<Identity, AuthError> {
     Ok(identity(account))
 }
 
+/// Check a valid token and extend its life without rotating it. The launcher
+/// and companion can share one token, so neither signs the other out.
+pub fn check(database: &Database, token: &str) -> Result<SessionInfo, AuthError> {
+    let token = token.trim();
+    if token.len() != TOKEN_BYTES * 2 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AuthError::InvalidToken);
+    }
+    let hash = token_hash(token);
+    let account = database
+        .resolve_session(&hash, now_ms())
+        .map_err(|error| unavailable("read session", error))?
+        .ok_or(AuthError::InvalidToken)?;
+    let expires_at_ms = now_ms() + SESSION_TTL_MS;
+    database
+        .extend_session(&hash, expires_at_ms)
+        .map_err(|error| unavailable("extend session", error))?;
+    Ok(SessionInfo {
+        account_id: account.account_id,
+        token: token.to_string(),
+        username: account.username,
+        display_name: account.display_name,
+        expires_at_ms,
+    })
+}
+
 /// Rotate a valid token and extend its life. The old token stops working.
 pub fn refresh(database: &Database, token: &str) -> Result<SessionInfo, AuthError> {
     let token = token.trim();
@@ -386,6 +411,14 @@ fn account_owns_character_and_tokens_rotate() {
 
     let b = register(&db, &user_b, "another-horse", "DbB").expect("register b");
     let account_b = verify(&db, &b.token).expect("verify b");
+    let checked = check(&db, &b.token).expect("check b");
+    assert_eq!(checked.token, b.token);
+    assert_eq!(
+        verify(&db, &b.token)
+            .expect("verify after check")
+            .account_id,
+        account_b.account_id
+    );
     assert!(db
         .load_character_for_account(account_b.account_id)
         .expect("load b")

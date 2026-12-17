@@ -27,3 +27,4 @@ x25519-dalek.workspace = true
 praetor.workspace = true
 aegis.workspace = true
 tracing = "0.1"
+ureq.workspace = true

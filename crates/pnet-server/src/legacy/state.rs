@@ -6,18 +6,28 @@ use crate::charstore::CharacterStore;
 use crate::database::{CharacterRow, CharacterSave};
 use crate::npc::{NpcRegistry, NpcStats};
 use crate::protocol::*;
+use pnet_core::game_protocol as core_protocol;
+use pnet_core::proto10::{PlayerState, RawState, StateLimits};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 pub const PLAYER_INTEREST_RADIUS: f32 = 350.0;
 pub const VEHICLE_INTEREST_RADIUS: f32 = 450.0;
+/// Most players and vehicles in one protocol 9 snapshot, whatever the server's
+/// view limits say: it repeats every field, so more would not fit a frame.
 pub const MAX_SNAPSHOT_PLAYERS: usize = 64;
 pub const MAX_SNAPSHOT_VEHICLES: usize = 128;
+/// The same two limits above this many players online.
+const CROWDED_SERVER: usize = 200;
+const CROWDED_SNAPSHOT_PLAYERS: usize = 32;
+const CROWDED_SNAPSHOT_VEHICLES: usize = 64;
 /// Profiles sent in a Welcome. Clients use snapshots for the player view; a
 /// full roster would make every join serialize and send the whole server.
 pub const MAX_WELCOME_PEERS: usize = 256;
+/// Snapshots carry every vehicle in view; far fewer than this fit a Welcome.
+const MAX_WELCOME_VEHICLES: usize = 64;
 /// Horizontal ground speed envelope on foot. Sprinting is ~7-8 m/s; the
 /// headroom covers ladders, vaults and short ragdoll slides.
 const MAX_FOOT_SPEED: f32 = 14.0;
@@ -67,6 +77,12 @@ const XP_PER_METRE: f32 = 0.1;
 const XP_PER_LEVEL: u32 = 500;
 const CHAT_WINDOW_MS: u64 = 1_000;
 const MAX_CHAT_PER_WINDOW: u8 = 3;
+/// The companion keeps a small shared history. In-game chat and companion
+/// chat both go into it, so either side sees the same conversation.
+const MAX_COMPANION_CHAT: usize = 200;
+const COMPANION_CHAT_INITIAL: usize = 50;
+const COMPANION_CHAT_BATCH: usize = 100;
+const COMPANION_CHAT_NAME_LEN: usize = 48;
 /// One real second advances 30 in-game seconds: a full day is 48 real minutes.
 const WORLD_CLOCK_SCALE: f64 = 30.0;
 /// Weather is re-rolled once per in-game hour (two real minutes).
@@ -186,6 +202,8 @@ impl MoveGuard {
 #[derive(Clone, Debug)]
 pub struct Player {
     pub profile: PlayerProfile,
+    /// `normalized_name` of the profile's name, which never changes online.
+    name_key: String,
     pub position: Vec3,
     pub velocity: Vec3,
     pub yaw: f32,
@@ -414,12 +432,27 @@ impl EventOutcome {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionChatEntry {
+    pub id: u64,
+    pub name: String,
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: u64,
+    /// True when the line came from a player in the game, false when it came
+    /// from the companion web client.
+    pub from_game: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct PlayerAdminView {
     pub id: u64,
     pub name: String,
     pub position: Vec3,
     pub health: f32,
     pub armor: f32,
+    /// `FLAG_*` state bits (dead, in vehicle...), for the damage checks.
+    pub flags: u32,
     pub vehicle_id: u64,
     pub seat: u8,
     pub balance: i64,
@@ -498,6 +531,8 @@ pub enum JoinError {
     InvalidName,
     Banned,
     NameTaken,
+    /// The name belongs to a pre-account character row with no owner.
+    LegacyNameReserved,
     AuthRequired,
 }
 
@@ -510,6 +545,9 @@ impl std::fmt::Display for JoinError {
             Self::InvalidName => "invalid name",
             Self::Banned => "banned",
             Self::NameTaken => "name already in use",
+            // Keep this under 58 characters: the Eagle Eye kick card truncates
+            // the reason field after 58 characters.
+            Self::LegacyNameReserved => "old character holds this name; ask an admin to link it",
             Self::AuthRequired => "account token required",
         };
         f.write_str(text)
@@ -558,7 +596,13 @@ pub struct Core {
     stats: AntiCheatStats,
     /// Events produced by the tick (vehicle despawns) for the server loop.
     pending_events: Vec<WorldEvent>,
+    /// Shared chat history for the non-injected companion client.
+    companion_chat: VecDeque<CompanionChatEntry>,
+    companion_chat_next_id: u64,
     snapshot_hz: u16,
+    /// How far and how much one player sees: `--radius`, `--entities`,
+    /// `--vehicle-radius` and `--vehicles`. The same on both protocols.
+    view: StateLimits,
     vehicle_orphan_ms: u64,
     last_vehicle_sweep_ms: u64,
     /// Shared NPC population (protocol 6).
@@ -599,7 +643,15 @@ impl Core {
             accounts_enabled: false,
             stats: AntiCheatStats::default(),
             pending_events: Vec::new(),
+            companion_chat: VecDeque::new(),
+            companion_chat_next_id: 1,
             snapshot_hz: 20,
+            view: StateLimits {
+                player_radius: PLAYER_INTEREST_RADIUS,
+                max_players: MAX_SNAPSHOT_PLAYERS,
+                vehicle_radius: VEHICLE_INTEREST_RADIUS,
+                max_vehicles: MAX_SNAPSHOT_VEHICLES,
+            },
             vehicle_orphan_ms: DEFAULT_VEHICLE_ORPHAN_MS,
             last_vehicle_sweep_ms: 0,
             npcs: NpcRegistry::new(),
@@ -608,6 +660,10 @@ impl Core {
 
     pub fn set_snapshot_hz(&mut self, hz: u16) {
         self.snapshot_hz = hz.max(1);
+    }
+
+    pub fn set_view(&mut self, view: StateLimits) {
+        self.view = view;
     }
 
     pub fn set_vehicle_orphan_ms(&mut self, ms: u64) {
@@ -620,6 +676,34 @@ impl Core {
 
     fn normalized_name(name: &str) -> String {
         name.trim().to_lowercase()
+    }
+
+    fn clean_chat_text(text: &str) -> Option<String> {
+        let text: String = text
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(MAX_CHAT_LEN)
+            .collect();
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn clean_companion_name(name: &str) -> Option<String> {
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(COMPANION_CHAT_NAME_LEN)
+            .collect();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
 
     fn clean_name(name: &str) -> Option<String> {
@@ -635,6 +719,84 @@ impl Core {
 
     pub fn player_count(&self) -> usize {
         self.players.len()
+    }
+
+    /// Names only. The companion must never receive positions, health or
+    /// account data; it is a public chat client, not an admin tool.
+    pub fn companion_players(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .players
+            .values()
+            .map(|player| player.profile.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The newest chat id, even when the caller already has every message.
+    /// The client uses this to notice a server restart and reset its cursor.
+    pub fn companion_chat_latest_id(&self) -> u64 {
+        self.companion_chat_next_id.saturating_sub(1)
+    }
+
+    /// Messages newer than `after`. A fresh client gets the last 50 lines;
+    /// a polling client gets at most 100 so one request cannot grow without
+    /// bound. The log itself is capped at 200 entries.
+    pub fn companion_chat_since(&self, after: u64) -> Vec<CompanionChatEntry> {
+        let mut entries: Vec<CompanionChatEntry> = self
+            .companion_chat
+            .iter()
+            .filter(|entry| entry.id > after)
+            .cloned()
+            .collect();
+        let limit = if after == 0 {
+            COMPANION_CHAT_INITIAL
+        } else {
+            COMPANION_CHAT_BATCH
+        };
+        if entries.len() > limit {
+            entries.drain(..entries.len() - limit);
+        }
+        entries
+    }
+
+    /// Add a companion message to the shared log and queue it for in-game
+    /// clients. The caller supplies an already-authenticated display name.
+    pub fn companion_chat_post(
+        &mut self,
+        name: &str,
+        text: &str,
+    ) -> Option<CompanionChatEntry> {
+        let name = Self::clean_companion_name(name)?;
+        let text = Self::clean_chat_text(text)?;
+        let entry = self.push_companion_chat(&name, &text, false);
+        self.pending_events.push(WorldEvent::Chat {
+            from: 0,
+            name,
+            text,
+        });
+        Some(entry)
+    }
+
+    fn push_companion_chat(
+        &mut self,
+        name: &str,
+        text: &str,
+        from_game: bool,
+    ) -> CompanionChatEntry {
+        let entry = CompanionChatEntry {
+            id: self.companion_chat_next_id,
+            name: name.to_string(),
+            text: text.to_string(),
+            at: now_ms(),
+            from_game,
+        };
+        self.companion_chat_next_id = self.companion_chat_next_id.wrapping_add(1).max(1);
+        self.companion_chat.push_back(entry.clone());
+        while self.companion_chat.len() > MAX_COMPANION_CHAT {
+            self.companion_chat.pop_front();
+        }
+        entry
     }
 
     pub fn vehicle_count(&self) -> usize {
@@ -1002,9 +1164,15 @@ impl Core {
                     // banned name would create an owned row that can never
                     // join.
                     self.check_name_policy(&key)?;
-                    // Legacy and owned rows both reserve their name.
-                    if self.character_names.contains_key(&key) {
-                        return Err(JoinError::NameTaken);
+                    // Legacy and owned rows both reserve their name. Keep the
+                    // reasons separate: an unowned legacy row is a linking
+                    // problem, not a live name collision.
+                    if let Some(owner) = self.character_names.get(&key) {
+                        return Err(if owner.is_none() {
+                            JoinError::LegacyNameReserved
+                        } else {
+                            JoinError::NameTaken
+                        });
                     }
                     let saved = self.progress.get(&key).cloned();
                     let xp = saved.as_ref().map(|record| record.xp).unwrap_or(0);
@@ -1043,11 +1211,7 @@ impl Core {
         };
         let key = Self::normalized_name(&name);
         self.check_name_policy(&key)?;
-        if self
-            .players
-            .values()
-            .any(|player| Self::normalized_name(&player.profile.name) == key)
-        {
+        if self.players.values().any(|player| player.name_key == key) {
             return Err(JoinError::NameTaken);
         }
 
@@ -1090,6 +1254,7 @@ impl Core {
             id,
             Player {
                 profile: profile.clone(),
+                name_key: key,
                 position,
                 velocity: Vec3::new(0.0, 0.0, 0.0),
                 yaw: 0.0,
@@ -1171,7 +1336,12 @@ impl Core {
                 .take(MAX_WELCOME_PEERS)
                 .map(|p| p.profile.clone())
                 .collect(),
-            vehicles: self.vehicles.values().map(Vehicle::snapshot).collect(),
+            vehicles: self
+                .vehicles
+                .values()
+                .take(MAX_WELCOME_VEHICLES)
+                .map(Vehicle::snapshot)
+                .collect(),
             world: self.world_snapshot(),
         })
     }
@@ -1955,21 +2125,14 @@ impl Core {
                     return EventOutcome::default();
                 }
                 player.chat_in_window += 1;
-                let text = text.trim();
-                if text.is_empty() {
+                let Some(text) = Self::clean_chat_text(&text) else {
                     return EventOutcome::default();
-                }
-                let text: String = text
-                    .chars()
-                    .filter(|character| !character.is_control())
-                    .take(MAX_CHAT_LEN)
-                    .collect();
-                if text.trim().is_empty() {
-                    return EventOutcome::default();
-                }
+                };
+                let name = player.profile.name.clone();
+                self.push_companion_chat(&name, &text, true);
                 EventOutcome::broadcast(WorldEvent::Chat {
                     from: player_id,
-                    name: player.profile.name.clone(),
+                    name,
                     text,
                 })
             }
@@ -1981,6 +2144,61 @@ impl Core {
         self.snapshot_source().snapshot_for(player_id)
     }
 
+    /// Everything protocol 10 sends, copied in one pass. `names` shares one
+    /// `Arc` per player between passes, so this does not allocate a string for
+    /// every player at 20 Hz.
+    pub fn raw_state(&self, names: &mut HashMap<u64, std::sync::Arc<str>>) -> RawState {
+        let now = now_ms();
+        names.retain(|id, _| self.players.contains_key(id));
+        RawState {
+            tick: self.tick,
+            server_time_ms: now,
+            world: to_core_world(self.world_snapshot()),
+            players: self
+                .players
+                .values()
+                .map(|p| {
+                    let name = names
+                        .entry(p.profile.id)
+                        .or_insert_with(|| p.profile.name.as_str().into());
+                    if **name != *p.profile.name {
+                        *name = p.profile.name.as_str().into();
+                    }
+                    PlayerState {
+                        id: p.profile.id,
+                        name: name.clone(),
+                        position: to_core_vec(p.position),
+                        velocity: to_core_vec(p.velocity),
+                        yaw: p.yaw,
+                        pitch: p.pitch,
+                        health: p.health,
+                        armor: p.armor,
+                        weapon: p.weapon,
+                        flags: p.flags,
+                        vehicle_id: p.vehicle_id,
+                        seat: p.seat,
+                        seq: p.seq,
+                        age_ms: age_ms(p.last_update_ms, now),
+                        character_hash: p.character_hash,
+                        model: p.model,
+                        level: p.level,
+                        xp: p.xp,
+                    }
+                })
+                .collect(),
+            vehicles: self
+                .vehicles
+                .values()
+                .map(|v| to_core_vehicle(v.snapshot_at(now)))
+                .collect(),
+            npcs: self
+                .npcs
+                .all_snapshots(now)
+                .map(to_core_npc)
+                .collect(),
+        }
+    }
+
     /// The read-only state a snapshot needs. The server builds and encodes
     /// snapshots on several threads, so this borrows only the maps and copies
     /// the small world value instead of requiring the whole `Core` to be Sync.
@@ -1990,6 +2208,7 @@ impl Core {
             vehicles: &self.vehicles,
             tick: self.tick,
             world: self.world_snapshot(),
+            view: self.view,
         }
     }
 
@@ -2027,6 +2246,7 @@ impl Core {
                 position: p.position,
                 health: p.health,
                 armor: p.armor,
+                flags: p.flags,
                 vehicle_id: p.vehicle_id,
                 seat: p.seat,
                 balance: p.profile.balance,
@@ -2035,6 +2255,16 @@ impl Core {
                 xp: p.xp,
             })
             .collect()
+    }
+
+    /// A kick with its own reason (server scripts).
+    pub fn kick_with_reason(&mut self, player_id: u64, reason: &str) -> bool {
+        if !self.players.contains_key(&player_id) {
+            return false;
+        }
+        self.pending_kicks.push((player_id, reason.to_string()));
+        self.pending_disconnects.push(player_id);
+        true
     }
 
     pub fn admin_kick(&mut self, player_id: u64) -> bool {
@@ -2313,6 +2543,7 @@ pub struct SnapshotSource<'a> {
     pub vehicles: &'a HashMap<u64, Vehicle>,
     pub tick: u64,
     pub world: WorldSnapshot,
+    pub view: StateLimits,
 }
 
 impl SnapshotSource<'_> {
@@ -2322,15 +2553,17 @@ impl SnapshotSource<'_> {
         let origin = player.position;
         // At high population, keep each client's outgoing snapshot bounded so
         // the server can sustain the snapshot rate instead of serializing the
-        // entire 350 m neighbourhood for every player.
-        let (max_players, max_vehicles) = if self.players.len() > 200 {
-            (32, 64)
+        // entire neighbourhood for every player.
+        let (most_players, most_vehicles) = if self.players.len() > CROWDED_SERVER {
+            (CROWDED_SNAPSHOT_PLAYERS, CROWDED_SNAPSHOT_VEHICLES)
         } else {
             (MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_VEHICLES)
         };
+        let max_players = self.view.max_players.min(most_players);
+        let max_vehicles = self.view.max_vehicles.min(most_vehicles);
         let own_vehicle = player.vehicle_id;
-        let player_radius = PLAYER_INTEREST_RADIUS * PLAYER_INTEREST_RADIUS;
-        let vehicle_radius = VEHICLE_INTEREST_RADIUS * VEHICLE_INTEREST_RADIUS;
+        let player_radius = self.view.player_radius * self.view.player_radius;
+        let vehicle_radius = self.view.vehicle_radius * self.view.vehicle_radius;
         // The receiver, its own vehicle and everyone sharing that vehicle are
         // always in the snapshot: a passenger must never lose its driver to
         // the interest radius or the player cap.
@@ -2400,6 +2633,70 @@ impl SnapshotSource<'_> {
             vehicles,
             world: self.world,
         })
+    }
+}
+
+// This crate and pnet-core each carry the same protocol 9 structs. These
+// conversions are the one place where they meet.
+fn to_core_vec(v: Vec3) -> core_protocol::Vec3 {
+    core_protocol::Vec3::new(v.x, v.y, v.z)
+}
+
+fn to_core_world(w: WorldSnapshot) -> core_protocol::WorldSnapshot {
+    core_protocol::WorldSnapshot {
+        clock_seconds: w.clock_seconds,
+        day: w.day,
+        weather: w.weather,
+        revision: w.revision,
+    }
+}
+
+fn to_core_vehicle(v: VehicleSnapshot) -> core_protocol::VehicleSnapshot {
+    core_protocol::VehicleSnapshot {
+        id: v.id,
+        model: v.model,
+        position: to_core_vec(v.position),
+        rotation: core_protocol::Quat {
+            x: v.rotation.x,
+            y: v.rotation.y,
+            z: v.rotation.z,
+            w: v.rotation.w,
+        },
+        velocity: to_core_vec(v.velocity),
+        health: v.health,
+        doors: v.doors,
+        honk: v.honk,
+        engine: v.engine,
+        flags: v.flags,
+        driver: v.driver,
+        owner: v.owner,
+        occupants: v
+            .occupants
+            .into_iter()
+            .map(|o| core_protocol::SeatOccupant {
+                seat: o.seat,
+                player: o.player,
+            })
+            .collect(),
+        seq: v.seq,
+        age_ms: v.age_ms,
+    }
+}
+
+fn to_core_npc(n: NpcSnapshot) -> core_protocol::NpcSnapshot {
+    core_protocol::NpcSnapshot {
+        id: n.id,
+        kind: n.kind,
+        model: n.model,
+        owner: n.owner,
+        position: to_core_vec(n.position),
+        velocity: to_core_vec(n.velocity),
+        yaw: n.yaw,
+        pitch: n.pitch,
+        flags: n.flags,
+        vehicle: n.vehicle,
+        seat: n.seat,
+        age_ms: n.age_ms,
     }
 }
 
@@ -2501,6 +2798,40 @@ mod tests {
         let snap = core.snapshot_for(ids[0]).unwrap();
         assert!(snap.players.len() <= MAX_SNAPSHOT_PLAYERS);
         assert!(snap.players.iter().any(|p| p.id == ids[0]));
+    }
+
+    /// `--radius`, `--entities`, `--vehicle-radius` and `--vehicles` hold for
+    /// protocol 9 too; before, only protocol 10 looked at them.
+    #[test]
+    fn the_view_limits_hold_for_full_snapshots() {
+        let mut core = Core::new("test", 0);
+        let mut ids = Vec::new();
+        for i in 0..20u32 {
+            let (id, _) = core.join(&format!("p{i}")).unwrap();
+            // One player every 20 m: 0, 20, 40 .. 380 m away from the first.
+            core.players.get_mut(&id).unwrap().position = Vec3::new(i as f32 * 20.0, 0.0, 0.0);
+            ids.push(id);
+        }
+        let seen = |core: &Core| core.snapshot_for(ids[0]).unwrap().players.len();
+        // Without flags, what it always was: 350 m, so 0..=340 m.
+        assert_eq!(seen(&core), 18);
+        let mut view = core.view;
+        view.player_radius = 100.0;
+        core.set_view(view);
+        assert_eq!(seen(&core), 6);
+        view.max_players = 3;
+        core.set_view(view);
+        let snap = core.snapshot_for(ids[0]).unwrap();
+        let nearest: Vec<u64> = snap.players.iter().map(|p| p.id).collect();
+        assert_eq!(nearest, ids[..3]);
+        // More than one protocol 9 frame can hold is cut to what it can.
+        view.max_players = 5_000;
+        view.player_radius = 10_000.0;
+        core.set_view(view);
+        for i in 20..100 {
+            core.join(&format!("p{i}")).unwrap();
+        }
+        assert_eq!(seen(&core), MAX_SNAPSHOT_PLAYERS);
     }
 
     #[test]
@@ -2754,6 +3085,30 @@ mod tests {
     }
 
     #[test]
+    fn companion_chat_is_shared_and_capped() {
+        let mut core = Core::new("test", 0);
+        let entry = core
+            .companion_chat_post("Companion", "  hello  ")
+            .expect("valid companion chat");
+        assert_eq!(entry.text, "hello");
+        assert!(!entry.from_game);
+        assert_eq!(core.companion_chat_since(0).len(), 1);
+        let events = core.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [WorldEvent::Chat { from: 0, name, text }]
+                if name == "Companion" && text == "hello"
+        ));
+        for i in 0..(MAX_COMPANION_CHAT + 5) {
+            assert!(core
+                .companion_chat_post("Companion", &format!("message {i}"))
+                .is_some());
+        }
+        assert_eq!(core.companion_chat.len(), MAX_COMPANION_CHAT);
+        assert_eq!(core.companion_chat_since(0).len(), COMPANION_CHAT_INITIAL);
+    }
+
+    #[test]
     fn chat_is_rate_limited() {
         let mut core = Core::new("test", 0);
         let (id, _) = core.join("Chatty").unwrap();
@@ -2787,6 +3142,10 @@ mod tests {
                 2_001
             )
             .is_some());
+        let mirrored = core.companion_chat_since(0);
+        assert!(mirrored
+            .iter()
+            .any(|entry| entry.from_game && entry.name == "Chatty" && entry.text == "later"));
     }
 
     #[test]
@@ -3339,6 +3698,60 @@ mod tests {
     }
 
     #[test]
+    fn combat_and_stance_flags_relay_with_aim_pitch() {
+        let mut core = Core::new("test", 0);
+        let (actor, _) = core.join("Actor").unwrap();
+        let (viewer, _) = core.join("Viewer").unwrap();
+        assert!(core.apply_player_input_at(actor, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(viewer, test_input(1, 1.0, 0.0, 0.0), 1_000));
+        let wanted = FLAG_ON_FOOT
+            | FLAG_AIMING
+            | FLAG_SHOOTING
+            | FLAG_RELOADING
+            | FLAG_CROUCHING
+            | FLAG_DODGING
+            | FLAG_WALKING;
+        let mut stance = test_input(2, 0.0, 0.0, 0.0);
+        stance.pitch = 0.35;
+        stance.flags = wanted;
+        assert!(core.apply_player_input_at(actor, stance, 1_040));
+        let snap = core.snapshot_for(viewer).unwrap();
+        let seen = snap.players.iter().find(|p| p.id == actor).unwrap();
+        assert_eq!(seen.flags & wanted, wanted);
+        assert!((seen.pitch - 0.35).abs() < 1e-6);
+        assert_eq!(seen.flags & FLAG_IN_VEHICLE, 0);
+    }
+
+    #[test]
+    fn weapon_class_is_relayed_and_limited_to_255() {
+        let mut core = Core::new("test", 0);
+        let (actor, _) = core.join("Actor").unwrap();
+        let (viewer, _) = core.join("Viewer").unwrap();
+        assert!(core.apply_player_input_at(actor, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(viewer, test_input(1, 1.0, 0.0, 0.0), 1_000));
+        let mut rifle = test_input(2, 0.0, 0.0, 0.0);
+        rifle.weapon = 3;
+        rifle.flags = FLAG_ON_FOOT | FLAG_AIMING;
+        assert!(core.apply_player_input_at(actor, rifle, 1_040));
+        let snap = core.snapshot_for(viewer).unwrap();
+        let seen = snap.players.iter().find(|p| p.id == actor).unwrap();
+        assert_eq!(seen.weapon, 3);
+        let mut max_id = test_input(3, 0.0, 0.0, 0.0);
+        max_id.weapon = MAX_WEAPON_ID;
+        assert!(core.apply_player_input_at(actor, max_id, 1_080));
+        let snap = core.snapshot_for(viewer).unwrap();
+        let seen = snap.players.iter().find(|p| p.id == actor).unwrap();
+        assert_eq!(seen.weapon, 255);
+        let mut too_big = test_input(4, 0.0, 0.0, 0.0);
+        too_big.weapon = 256;
+        assert!(!core.apply_player_input_at(actor, too_big, 1_120));
+        assert_eq!(core.stats().rejected_weapon, 1);
+        let snap = core.snapshot_for(viewer).unwrap();
+        let seen = snap.players.iter().find(|p| p.id == actor).unwrap();
+        assert_eq!(seen.weapon, 255);
+    }
+
+    #[test]
     fn model_keys_parse_from_hex_and_decimal() {
         assert_eq!(
             parse_model_key("65a46d35b8a9cfad"),
@@ -3413,8 +3826,11 @@ mod tests {
         let alice = test_identity(3);
         assert!(matches!(
             core.join_account("Legacy", Some(&alice)),
-            Err(JoinError::NameTaken)
+            Err(JoinError::LegacyNameReserved)
         ));
+        let legacy_message = JoinError::LegacyNameReserved.to_string();
+        assert_eq!(legacy_message, "old character holds this name; ask an admin to link it");
+        assert!(legacy_message.len() <= 58);
         assert!(core.join_account("Free Name", Some(&alice)).is_ok());
     }
 }

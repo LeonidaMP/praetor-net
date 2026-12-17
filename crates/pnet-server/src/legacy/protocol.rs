@@ -5,14 +5,22 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Version 9: full character appearance (every wardrobe piece, stored by the
+/// server and relayed to every client), player-versus-player damage reports
+/// checked by the server, and Lua/JavaScript resource scripting (net events and
+/// client script downloads). New messages are appended to the enums, so every
+/// version 8 message keeps its tag and layout.
+///
 /// Version 7: the welcome says whether the server marks this player as an
 /// admin, so only those players can open the Eagle Eye (F4) and Kerosene (F5)
 /// menus. Version 6 added the shared NPC population (`NpcClaim`/`NpcStates`/
 /// `NpcGone`, relayed in `NpcSnapshot`, handed over in `NpcOwner`). Version 5
 /// added 64-bit vehicle model keys, 16 seats, vehicle claims for any game
 /// vehicle, enter rejections and vehicle removal events.
-pub const PROTOCOL_VERSION: u16 = 8;
-pub const MAX_PLAYERS: usize = 2048;
+pub const PROTOCOL_VERSION: u16 = 9;
+/// Most players on one shard: every session slot of the transport.
+/// `--sessions` sets the limit of a running server (2,048 by default).
+pub const MAX_PLAYERS: usize = pnet_core::world::SLOT_COUNT;
 pub const MAX_VEHICLES: usize = 1_000;
 /// Network seat 0 is the driver/pilot; 1.. are passengers in the title's
 /// own seat order (title seat index + 1).
@@ -51,8 +59,27 @@ pub const FLAG_CLIMBING: u32 = 8192;
 pub const FLAG_SWIMMING: u32 = 16384;
 #[allow(dead_code)]
 pub const FLAG_RAGDOLL: u32 = 32768;
+/// Crouched stance (aiming or moving).
+#[allow(dead_code)]
+pub const FLAG_CROUCHING: u32 = 65536;
+/// Combat roll / dodge in progress.
+#[allow(dead_code)]
+pub const FLAG_DODGING: u32 = 131072;
 pub const MAX_NAME_LEN: usize = 24;
 pub const MAX_CHAT_LEN: usize = 160;
+
+/// Most wardrobe pieces one appearance may list (clothes, hair, tattoos,
+/// jewellery...).
+pub const MAX_APPEARANCE_ITEMS: usize = 96;
+/// Most JSON bytes one script net event may carry (it travels in one reliable
+/// frame).
+pub const MAX_SCRIPT_PAYLOAD: usize = 760;
+pub const MAX_SCRIPT_EVENT_NAME: usize = 64;
+pub const MAX_RESOURCE_NAME: usize = 32;
+/// Bytes of client script per `ResourceChunk` (one reliable frame).
+pub const RESOURCE_CHUNK_BYTES: usize = 700;
+/// Most client script bytes one server may send.
+pub const MAX_CLIENT_SCRIPT_BYTES: usize = 1024 * 1024;
 
 /// Voice is 48 kHz mono, 20 ms per frame. The game adapter sends PCM to the
 /// local bridge; the bridge codes Opus for the GNS wire.
@@ -152,8 +179,8 @@ pub struct PlayerInput {
     pub armor: f32,
     pub weapon: u32,
     /// See the `FLAG_*` constants: on foot, aiming, shooting, reloading,
-    /// dead, in vehicle, entering/exiting a vehicle and the locomotion gait
-    /// (walk/run/sprint/jump/fall/climb/swim/ragdoll).
+    /// crouching, dodging, dead, in vehicle, entering/exiting a vehicle and
+    /// the locomotion gait (walk/run/sprint/jump/fall/climb/swim/ragdoll).
     pub flags: u32,
     pub vehicle_id: u64,
     pub seat: u8,
@@ -162,6 +189,39 @@ pub struct PlayerInput {
     /// snapshots them so other clients can build the correct remote body.
     pub character_hash: u32,
     pub model: u64,
+}
+
+/// Everything a player wears: the model, its body (1 male, 2 female; the
+/// wardrobe tables differ) and every wardrobe piece (the title's item hashes,
+/// in the order they go on: clothes, hair, hair colour, facial hair, makeup,
+/// tattoos, piercings, jewellery, watches, gloves...). The server stores it
+/// with the character and sends it to every client; a receiver ignores an
+/// appearance older than the one it has (`revision`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Appearance {
+    pub model: u64,
+    pub gender: u8,
+    pub items: Vec<u32>,
+    pub revision: u32,
+}
+
+/// The sender's game saw its player hit another player's body (a bullet, a
+/// melee blow, a vehicle). The server checks it and passes it to the victim,
+/// whose game applies the damage to its own character.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DamageReport {
+    /// The victim's player id.
+    pub target: u64,
+    /// The title's weapon hash (0 unarmed).
+    pub weapon: u32,
+    /// Health the hit took from the victim's body on the sender's screen.
+    pub amount: f32,
+    /// The body part that was hit (title bone id, 0 unknown).
+    pub bone: u32,
+    pub melee: bool,
+    /// Where the sender and the hit were (for the server's range check).
+    pub from: Vec3,
+    pub at: Vec3,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -327,6 +387,16 @@ pub enum ClientMessage {
     /// NPCs the sender owned that are gone from its world (reliable).
     NpcGone {
         ids: Vec<u32>,
+    },
+    /// (v9) The sender's full look; stored with the character and relayed.
+    SetAppearance(Appearance),
+    /// (v9) The sender hit another player; checked by the server.
+    Damage(DamageReport),
+    /// (v9) A client script's `emitServer(name, ...)`; `payload` is the JSON
+    /// array of its arguments.
+    ScriptEvent {
+        name: String,
+        payload: String,
     },
 }
 
@@ -517,6 +587,50 @@ pub enum ServerMessage {
     NpcClaimed(Vec<NpcClaimReply>),
     /// Shared NPCs near the recipient (unreliable, about 10 Hz).
     NpcSnapshot(NpcSnapshotBatch),
+    /// (v9) A player's full look: sent to everyone when it changes and to a
+    /// joining player for everyone already in the world.
+    Appearance {
+        player_id: u64,
+        appearance: Appearance,
+    },
+    /// (v9) To the victim: another player hit you; apply the damage.
+    Damaged {
+        attacker: u64,
+        weapon: u32,
+        amount: f32,
+        bone: u32,
+        melee: bool,
+    },
+    /// (v9) To the attacker: whether the server accepted the hit.
+    DamageResult {
+        target: u64,
+        accepted: bool,
+        reason: String,
+    },
+    /// (v9) A server script's `emitClient(name, target, ...)`.
+    ScriptEvent {
+        name: String,
+        payload: String,
+    },
+    /// (v9) A resource's client scripts follow in `ResourceChunk`s: `files`
+    /// are their paths and sizes, in load order; `hash` is FNV-1a 64 of all
+    /// of their bytes in that order.
+    ResourceStart {
+        name: String,
+        files: Vec<(String, u32)>,
+        hash: u64,
+    },
+    /// (v9) Part of one client script file of a resource.
+    ResourceChunk {
+        name: String,
+        file: u16,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    /// (v9) The resource stopped on the server; stop its client scripts.
+    ResourceStop {
+        name: String,
+    },
 }
 
 /// Parses a 64-bit title model key as written by people: `65a46d35b8a9cfad`,
@@ -534,6 +648,18 @@ pub fn parse_model_key(text: &str) -> Option<u64> {
         return u64::from_str_radix(text, 16).ok().filter(|v| *v != 0);
     }
     text.parse::<u64>().ok().filter(|v| *v != 0)
+}
+
+/// FNV-1a 64 over the bytes, the resource download check.
+pub fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in *part {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, bincode::Error> {
@@ -558,6 +684,72 @@ mod tests {
         let bytes = encode(&message).unwrap();
         let decoded: ClientMessage = decode(&bytes).unwrap();
         assert!(matches!(decoded, ClientMessage::Hello { .. }));
+    }
+
+    #[test]
+    fn version_9_messages_keep_the_version_8_tags_and_fit_one_reliable_frame() {
+        // bincode writes the variant index as a u32 first: the old variants
+        // must keep theirs, the new ones come after them.
+        let tag = |bytes: Vec<u8>| u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        assert_eq!(tag(encode(&ClientMessage::NpcGone { ids: vec![] }).unwrap()), 8);
+        let appearance = Appearance {
+            model: 0x1234_5678_9abc_def0,
+            gender: 2,
+            items: (0..MAX_APPEARANCE_ITEMS as u32).collect(),
+            revision: 3,
+        };
+        let set = encode(&ClientMessage::SetAppearance(appearance.clone())).unwrap();
+        assert_eq!(tag(set.clone()), 9);
+        assert!(set.len() <= 900, "{}", set.len());
+        let damage = ClientMessage::Damage(DamageReport {
+            target: 2,
+            weapon: 0x1b06_d571,
+            amount: 25.0,
+            bone: 31086,
+            melee: false,
+            from: Vec3::new(1.0, 2.0, 3.0),
+            at: Vec3::new(4.0, 5.0, 6.0),
+        });
+        assert_eq!(tag(encode(&damage).unwrap()), 10);
+        let event = ClientMessage::ScriptEvent {
+            name: "x".repeat(MAX_SCRIPT_EVENT_NAME),
+            payload: "y".repeat(MAX_SCRIPT_PAYLOAD),
+        };
+        let bytes = encode(&event).unwrap();
+        assert_eq!(tag(bytes.clone()), 11);
+        assert!(bytes.len() <= 900, "{}", bytes.len());
+        match decode::<ClientMessage>(&set).unwrap() {
+            ClientMessage::SetAppearance(back) => assert_eq!(back, appearance),
+            _ => panic!("expected SetAppearance"),
+        }
+
+        assert_eq!(tag(encode(&ServerMessage::NpcClaimed(vec![])).unwrap()), 7);
+        let relayed = encode(&ServerMessage::Appearance {
+            player_id: 9,
+            appearance,
+        })
+        .unwrap();
+        assert_eq!(tag(relayed.clone()), 9);
+        assert!(relayed.len() <= 900, "{}", relayed.len());
+        let chunk = encode(&ServerMessage::ResourceChunk {
+            name: "r".repeat(MAX_RESOURCE_NAME),
+            file: 3,
+            offset: 7000,
+            data: vec![0u8; RESOURCE_CHUNK_BYTES],
+        })
+        .unwrap();
+        assert_eq!(tag(chunk.clone()), 14);
+        assert!(chunk.len() <= 900, "{}", chunk.len());
+        let event = encode(&ServerMessage::ScriptEvent {
+            name: "x".repeat(MAX_SCRIPT_EVENT_NAME),
+            payload: "y".repeat(MAX_SCRIPT_PAYLOAD),
+        })
+        .unwrap();
+        assert_eq!(tag(event.clone()), 12);
+        assert!(event.len() <= 900, "{}", event.len());
+        assert_eq!(tag(encode(&ServerMessage::ResourceStop { name: "r".into() }).unwrap()), 15);
+        assert_eq!(fnv1a64(&[b"ab", b"c"]), fnv1a64(&[b"abc"]));
+        assert_eq!(fnv1a64(&[b""]), 0xcbf2_9ce4_8422_2325);
     }
 
     #[test]

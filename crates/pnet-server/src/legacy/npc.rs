@@ -532,6 +532,11 @@ impl NpcRegistry {
 
     /// NPCs near `player` that someone else owns, nearest first and capped,
     /// plus the density hint for the player's own population.
+    /// Every shared NPC, for the protocol 10 state frame.
+    pub fn all_snapshots(&self, at_ms: u64) -> impl Iterator<Item = NpcSnapshot> + '_ {
+        self.npcs.values().map(move |npc| npc.snapshot(at_ms))
+    }
+
     pub fn snapshot_for(&self, player: u64, position: Vec3, at_ms: u64) -> NpcSnapshotBatch {
         let r2 = NPC_INTEREST * NPC_INTEREST;
         let mut near: Vec<(&Npc, f32)> = self

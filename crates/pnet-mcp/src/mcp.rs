@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::admin::{health_summary, AdminClient};
 
-pub const DEFAULT_MAX_PLAYERS: u64 = 2048;
+pub const DEFAULT_MAX_PLAYERS: u64 = 8192;
 
 pub struct McpServer {
     admin: AdminClient,

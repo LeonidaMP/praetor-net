@@ -28,10 +28,22 @@ pub fn from_game_position(pos: Vec3) -> [f32; 3] {
 }
 
 pub fn hello(name: &str) -> Vec<u8> {
+    hello_with_token(name, "")
+}
+
+/// Protocol-8 Hello with the account session token from the launcher.
+/// Servers with accounts reject an empty or expired token.
+pub fn hello_with_token(name: &str, token: &str) -> Vec<u8> {
+    hello_with_version(PROTOCOL_VERSION, name, token)
+}
+
+/// The Hello layout is the same in every version, so a server can always read
+/// the version and refuse it with a clear reason.
+pub fn hello_with_version(version: u16, name: &str, token: &str) -> Vec<u8> {
     bincode::serialize(&ClientMessage::Hello {
-        version: PROTOCOL_VERSION,
+        version,
         name: name.to_string(),
-        token: String::new(),
+        token: token.to_string(),
     })
     .expect("bincode of Hello cannot fail")
 }
@@ -227,15 +239,28 @@ mod tests {
     }
 
     #[test]
+    fn hello_carries_the_account_session_token() {
+        let bytes = hello_with_token("V", "abc123");
+        match decode_client(&bytes).unwrap() {
+            ClientMessage::Hello { name, token, .. } => {
+                assert_eq!(name, "V");
+                assert_eq!(token, "abc123");
+            }
+            _ => panic!("expected Hello"),
+        }
+    }
+
+    #[test]
     fn player_input_decodes_as_protocol_8() {
+        let flags = 512 | FLAG_CROUCHING | FLAG_DODGING | FLAG_AIMING;
         let input = Input {
             seq: 5,
             x: 1.0,
             y: 2.0,
             z: 3.0,
             yaw: 0.5,
-            pitch: 0.0,
-            flags: 512,
+            pitch: 0.25,
+            flags,
         };
         match decode_client(&player_input(&input)).unwrap() {
             ClientMessage::Player(player) => {
@@ -244,9 +269,12 @@ mod tests {
                 assert_eq!(player.position.x, 1.0);
                 assert_eq!(player.position.y, 3.0);
                 assert_eq!(player.position.z, 2.0);
-                assert_eq!(player.flags, 512);
+                assert_eq!(player.flags, flags);
+                assert_eq!(player.pitch, 0.25);
                 let back = input_from_player(&player);
                 assert_eq!((back.x, back.y, back.z), (1.0, 2.0, 3.0));
+                assert_eq!(back.flags, flags);
+                assert_eq!(back.pitch, 0.25);
             }
             _ => panic!("expected Player"),
         }

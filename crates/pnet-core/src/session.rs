@@ -8,9 +8,15 @@ use std::net::{SocketAddr, UdpSocket};
 use crate::flow::FlowControl;
 use crate::packet::{RxKey, TxKey, TYPE_REL};
 use crate::proto::{self, Reliable, Snapshot};
+use crate::proto10::StateEncoder;
 
 pub const RELIABLE_RTO_MS: u64 = 250;
+/// A frame sent this often is retried once a second from then on.
 pub const RELIABLE_MAX_ATTEMPTS: u32 = 24;
+/// A reliable message unanswered for this long ends the session. It is never
+/// skipped: the receiver takes messages strictly in order, so one given up on
+/// would silently block every later one.
+pub const RELIABLE_DEAD_MS: u64 = 20_000;
 pub const MAX_RELIABLE_BODY: usize = 900;
 /// Snapshots kept per delta-capable session. The base is the newest snapshot
 /// the client acknowledged, so 16 frames cover about 0.8 s at 20 Hz, more than
@@ -39,6 +45,8 @@ pub struct Session {
     /// The peer profile (character/model) has been sent to the other clients.
     pub identity_sent: bool,
     pub last_seen_ms: u64,
+    /// The client said goodbye: remove the session without the idle timeout.
+    pub leaving: bool,
     pub created_ms: u64,
     pub last_send_ms: u64,
     pub last_input_seq: u32,
@@ -74,6 +82,8 @@ pub struct Session {
     pub snapshot_acked: bool,
     /// The client could not apply a delta and asked for a keyframe.
     pub force_keyframe: bool,
+    /// Set when the client joined with the protocol 10 state wire.
+    pub state10: Option<Box<StateEncoder>>,
     /// Pending source-address validation. The old address stays authoritative
     /// until the challenge is answered.
     pub path_candidate: Option<PathCandidate>,
@@ -114,6 +124,7 @@ impl Session {
             joined: false,
             identity_sent: false,
             last_seen_ms: now_ms,
+            leaving: false,
             created_ms: now_ms,
             last_send_ms: now_ms,
             last_input_seq: 0,
@@ -137,6 +148,7 @@ impl Session {
             snapshot_ack_tick: 0,
             snapshot_acked: false,
             force_keyframe: false,
+            state10: None,
             path_candidate: None,
             priority_enabled: false,
             interest: None,
@@ -586,6 +598,15 @@ impl ReliableTx {
         out
     }
 
+    /// The other side has not confirmed the oldest message for so long that
+    /// the session is dead, even if other packets still arrive.
+    pub fn stalled(&self, now_ms: u64) -> bool {
+        self.pending
+            .values()
+            .next()
+            .is_some_and(|p| now_ms.saturating_sub(p.first_ms) > RELIABLE_DEAD_MS)
+    }
+
     pub fn frame(&self, id: u32) -> Option<&[u8]> {
         self.pending.get(&id).map(|p| p.frame.as_slice())
     }
@@ -889,6 +910,55 @@ mod tests {
         rx.receive(2, 1, vec![]);
         rx.receive(4, 1, vec![]);
         assert_eq!(rx.sack(), Some((0, 0b1010)));
+    }
+
+    /// Both ends of one direction of the channel. `lost(now)` says whether the
+    /// path drops everything at that moment.
+    fn deliver(frames: &[&[u8]], until_ms: u64, lost: impl Fn(u64) -> bool) -> Vec<Vec<u8>> {
+        let (mut tx, mut rx) = (ReliableTx::default(), ReliableRx::default());
+        for frame in frames {
+            tx.enqueue(proto::KIND_EVENT, frame, None, 1_000);
+        }
+        let mut got = Vec::new();
+        for now in (1_000..until_ms).step_by(50) {
+            for id in tx.due(now) {
+                if lost(now) {
+                    continue;
+                }
+                let frame = Reliable::decode(tx.frame(id).unwrap()).unwrap();
+                got.extend(rx.receive(frame.msg_id, frame.kind, frame.body));
+                if let Some(ack) = rx.ack() {
+                    tx.ack(ack);
+                }
+            }
+        }
+        got.into_iter().map(|(_, body)| body).collect()
+    }
+
+    /// The receiver takes messages strictly in order, so giving up on one would
+    /// block every later one for the rest of the session.
+    #[test]
+    fn a_long_outage_does_not_end_the_reliable_channel() {
+        let outage = |now: u64| now < 10_000;
+        assert_eq!(
+            deliver(&[b"first", b"second"], 15_000, outage),
+            [b"first".to_vec(), b"second".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_message_nobody_confirms_marks_the_session_dead() {
+        let mut tx = ReliableTx::default();
+        assert!(!tx.stalled(1_000_000));
+        let first = tx.enqueue(proto::KIND_EVENT, b"hi", None, 1_000);
+        tx.enqueue(proto::KIND_EVENT, b"there", None, 15_000);
+        // Still tried, about once a second, for the whole time.
+        let tries = (1_000..21_000).step_by(50).filter(|now| tx.due(*now).contains(&first));
+        assert!((20..40).contains(&tries.count()));
+        assert!(!tx.stalled(21_000));
+        assert!(tx.stalled(21_001));
+        tx.ack(first);
+        assert!(!tx.stalled(21_001));
     }
 
     #[test]

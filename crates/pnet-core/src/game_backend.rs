@@ -9,6 +9,10 @@
 //! a dependency on the game server and lets both sides use their existing
 //! types.
 
+use std::sync::Arc;
+
+use crate::proto10::StateFrame;
+
 /// One reliable or unreliable application message.
 #[derive(Clone, Debug)]
 pub struct AppFrame {
@@ -75,9 +79,19 @@ pub trait GameBackend: Send + Sync {
     fn welcome(&self, player_id: u64) -> Option<Vec<u8>>;
     /// A bincode `ServerMessage::Snapshot` for one player.
     fn snapshot(&self, player_id: u64) -> Option<Vec<u8>>;
+    /// The whole world for one snapshot pass, for protocol 10 sessions. Called
+    /// once per pass on the packet loop, never from a snapshot worker: copy the
+    /// state under the lock, release it, then call `StateFrame::build`.
+    ///
+    /// `None` keeps protocol 10 sessions on `snapshot()` and `periodic()`.
+    fn snapshot_frame(&self) -> Option<Arc<StateFrame>> {
+        None
+    }
     /// Called once per server tick. Returns events and kicks.
     fn tick(&self) -> Vec<AppFrame>;
-    /// Called at 10 Hz. Used for NPC snapshots and other extra channels.
+    /// Called at 10 Hz. Used for NPC snapshots and other extra channels. A
+    /// protocol 10 session does not get the `NpcSnapshot` messages from here:
+    /// its state frames carry the NPCs.
     fn periodic(&self) -> Vec<AppFrame>;
 
     /// A short label for status output.

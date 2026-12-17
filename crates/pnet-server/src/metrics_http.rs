@@ -5,6 +5,7 @@
 //! session table. A bearer token is required, and a non-loopback bind is
 //! refused, so the endpoint cannot be exposed by accident.
 
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::thread;
@@ -30,10 +31,11 @@ pub fn start(bind: &str, port: u16, token: String, metrics: Arc<Metrics>) -> Res
         .spawn(move || {
             let expected = format!("Bearer {token}");
             for mut request in server.incoming_requests() {
+                // A scrape has no body: read at most a little, so a large upload cannot grow memory.
                 let mut body = Vec::new();
-                let _ = request.as_reader().read_to_end(&mut body);
+                let _ = request.as_reader().take(4096).read_to_end(&mut body);
                 let authorized = request.headers().iter().any(|header| {
-                    header.field.equiv("Authorization") && header.value.as_str() == expected
+                    header.field.equiv("Authorization") && secret_eq(header.value.as_str(), &expected)
                 });
                 let path = request.url().split('?').next().unwrap_or("/");
                 let response = if !authorized {
@@ -126,4 +128,15 @@ mod tests {
         let error = start("0.0.0.0", 0, "secret".into(), Arc::new(Metrics::default())).unwrap_err();
         assert!(error.to_string().contains("loopback"));
     }
+}
+
+/// Constant-time comparison of a presented secret with the expected one (no early exit on the first
+/// differing byte, so response timing does not reveal how much of a guess was right).
+fn secret_eq(got: &str, expected: &str) -> bool {
+    let (a, b) = (got.as_bytes(), expected.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8 | u8::from(a.len() != b.len());
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0xff);
+    }
+    diff == 0
 }

@@ -114,6 +114,18 @@ pub struct TxKey {
     buf: Vec<u8>,
 }
 
+/// What sealing one 120-byte packet costs on this machine with this build, in
+/// nanoseconds. Takes about a millisecond.
+pub fn seal_cost_ns() -> u64 {
+    const ROUNDS: u32 = 1_000;
+    let mut key = TxKey::new(&[7; 32], 1);
+    let start = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let _ = std::hint::black_box(key.seal(1, 1, 0, 0, &[0; 120]));
+    }
+    (start.elapsed() / ROUNDS).as_nanos() as u64
+}
+
 impl TxKey {
     pub fn new(key: &[u8; 32], dir: u32) -> Self {
         Self::with_rekey_after(key, dir, DEFAULT_REKEY_RECORDS)

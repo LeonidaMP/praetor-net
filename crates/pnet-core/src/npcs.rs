@@ -463,6 +463,10 @@ impl NpcRegistry {
         self.npcs.len()
     }
 
+    pub fn all_snapshots(&self, at_ms: u64) -> Vec<NpcSnapshot> {
+        self.npcs.values().map(|npc| npc.snapshot(at_ms)).collect()
+    }
+
     pub fn snapshot_for(&self, player: u64, position: Vec3, at_ms: u64) -> NpcSnapshotBatch {
         let r2 = NPC_INTEREST * NPC_INTEREST;
         let mut near: Vec<(&Npc, f32)> = self

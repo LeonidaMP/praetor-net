@@ -427,6 +427,18 @@ impl Database {
         Ok(None)
     }
 
+    /// Extend a live session without rotating its token. The launcher and the
+    /// companion share one token, so a rotation would sign the other out.
+    pub fn extend_session(&self, token_hash: &str, expires_at_ms: u64) -> Result<()> {
+        let mut conn = self.pool.get_conn()?;
+        conn.exec_drop(
+            "UPDATE sessions SET expires_at_ms = ?, last_seen = CURRENT_TIMESTAMP
+             WHERE token_hash = ?",
+            (expires_at_ms, token_hash),
+        )?;
+        Ok(())
+    }
+
     /// Replace an old token with a new one for the same account. The old hash
     /// is deleted, so a stolen old token stops working after a refresh.
     pub fn rotate_session(

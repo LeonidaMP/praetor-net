@@ -226,6 +226,15 @@ The first plaintext byte is the kind.
 | 16 | Snapshot, RLE | S→C | kind 16 + `compress(kind 1 body)` |
 | 17 | Snapshot delta, RLE | S→C | kind 17 + `compress(kind 15 body)` |
 | 18 | Snapshot NACK | C→S | `last applied tick u32`, asks for a keyframe |
+| 4 | Bye | C→S | empty; the session ends at once |
+| 19 | State keyframe (Game v10) | S→C | see 3.5 |
+| 20 | State delta (Game v10) | S→C | see 3.5 |
+| 21 | State ACK (Game v10) | C→S | `frame number u32` |
+| 22 | State NACK (Game v10) | C→S | `frame number u32`, asks for a keyframe |
+
+19 to 22 hold in data records of the game protocol only. In the compact protocol
+19 is a prioritized snapshot; 20 in a type 0x12 record is a selective ack, and
+21 and 22 in a reliable frame are Transfer and Claim ([Scale](SCALE.md)).
 
 The input `flags` field carries two capability bits. `1 << 31` means the client
 can apply delta snapshots. `1 << 30` means it can decode the RLE variant. The
@@ -302,6 +311,26 @@ Fragments are unreliable. A receiver keeps at most four partial messages, each
 at most 64 fragments (about 75 KiB), and drops a set older than 2 s. A game-protocol
 snapshot commonly needs two fragments. A lost fragment loses that snapshot,
 which is correct: snapshots are not retransmitted.
+
+### 3.5 State frames (protocol 10)
+
+One frame carries the players, vehicles and NPCs one client sees, and the world
+when it changed. The byte layout is in the module documentation of
+[`proto10.rs`](../crates/pnet-core/src/proto10.rs). The rules:
+
+* Frames are numbered by snapshot pass. Players and vehicles are in every frame,
+  NPCs in every second one. Only a frame with all sections can be a base.
+* A **keyframe** (19) needs no base. It is sent on join and after a NACK only.
+* A **delta** (20) names its base: the newest frame the client confirmed. It holds
+  what is new, changed or gone since then. A new entity is complete in every
+  delta until the client confirms a frame that has it.
+* The client confirms its newest complete frame (21) at most every 180 ms, or at
+  once when it brought a new entity. It asks for a keyframe (22) when the base is
+  missing. A lost frame therefore costs one frame, not a round trip.
+* Positions are 2 cm steps, velocities 1 cm/s, yaw 16 bits, vehicle rotation 32
+  bits. Health, armor, flags and sequence numbers are exact.
+* A frame has at most 64 fragments. When more is in view, the furthest is left
+  out.
 
 ## 4. Reliable frames
 
@@ -383,7 +412,7 @@ source authoritative. The ticket is at most 4 KiB and lives at most 300 seconds.
 * Key epoch: 2^24 records by default, 2^32 hard ceiling. A sender rekeys before
   either counter wraps.
 * Session id: 32 bits, with 13 bits of slot and 19 bits of per-run salt.
-* Snapshot entities: 64 maximum, 24 in the scale test.
+* Compact snapshot entities: 64 maximum, 24 in the scale test.
 * Compact snapshot: 26 + 64 × 11 = 730 bytes worst case, under one datagram.
 * game-protocol snapshot: up to 64 fragments, 64 KiB reassembly cap.
 * Names: 1..32 UTF-8 bytes, control characters removed.

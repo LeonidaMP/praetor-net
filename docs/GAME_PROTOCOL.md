@@ -1,4 +1,9 @@
-# Game protocol v8
+# Game protocol
+
+Versions 9 and 10 differ only in how state travels. Version 9 sends the
+`Snapshot` and `NpcSnapshot` messages below. Version 10 sends
+[state frames](WIRE.md#35-state-frames-protocol-10): only what changed, for
+players, vehicles, NPCs and the world together. A shard serves both.
 
 The optional game protocol is a generic, transport-agnostic wire schema for an
 open-world game. It is defined in
@@ -54,9 +59,9 @@ snapshots carry the full set of visible names.
 ### Player
 
 The client sends position, velocity, yaw, pitch, health, armour, weapon, flags
-and seat state. The server validates sequence order and movement limits. The
-receiver's own snapshot always includes the authoritative echo, so the client
-can verify sync.
+and seat state. `weapon` is a weapon class id in 0..255. The server validates
+sequence order, movement limits and the weapon id range. The receiver's own
+snapshot always includes the authoritative echo, so the client can verify sync.
 
 ### Snapshot
 
@@ -109,8 +114,8 @@ limit. Every length is bounded before allocation.
 
 | Limit | Value |
 | --- | ---: |
-| Protocol version | 8 |
-| Players in the schema | 2,048 |
+| Protocol versions | 9 and 10 |
+| Players on one shard | 8,192 (`--sessions`, default 2,048) |
 | Vehicles in the schema | 1,000 |
 | Vehicle seats | 16 |
 | Reliable body | 900 bytes |
@@ -118,10 +123,8 @@ limit. Every length is bounded before allocation.
 | Fragment reassembly | 2 s |
 | Decode limit | 75,000 bytes |
 
-The transport's compact shard can hold 8,192 sessions. The full game schema has
-a lower practical player cap because snapshots carry names, models and world
-metadata. `pnet-server` rejects `--protocol game` with more than 2,048 sessions;
-use `--sessions 2048` or lower for a game shard.
+8,192 is the number of session slots. How many players a shard carries at 20 Hz
+depends on the machine and the view limits; see [CAPACITY.md](CAPACITY.md).
 
 ## Adapter responsibilities
 

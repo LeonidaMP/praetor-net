@@ -2,6 +2,7 @@
 members = [
     "crates/pnet-core",
     "crates/pnet-server",
+    "crates/pnet-script",
     "crates/pnet-load",
     "crates/pnet-mcp",
     "crates/pnet-gns",
@@ -37,6 +38,7 @@ praetor = { path = "vendor/praetor-rs" }
 # The vendored Praetor crate depends on AEGIS, whose default build needs
 # clang-cl on Windows. The pure-Rust backend keeps this test buildable here.
 aegis = { version = "0.9", features = ["pure-rust"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [profile.release]
 opt-level = 3

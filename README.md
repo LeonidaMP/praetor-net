@@ -101,6 +101,10 @@ What is proven today:
 - 8,000 protocol-8 bots plus both real LARP clients with the supported mixed
   profile: 9 entities and 16 snapshot threads, 15.43 Hz and 8,000/8,000 synced
   (reports in `docs/benchmarks/`).
+- 8,000 game bots on state wire 10 with 24 entities: 8,000/8,000 synced, p05
+  19.5 Hz with 16 snapshot threads and 19.8 Hz with 8; with both real LARP
+  clients and server scripts in the same run, p05 17.3 Hz. One PC over loopback;
+  see [Capacity](docs/CAPACITY.md#game-protocol-at-8000-players-on-one-pc-2026-12-16).
 - Stateless handshake cookies: a spoofed flood allocates no pending slot.
 - In-place rekeying: the record header carries a key epoch and both sides derive
   the next key without a reconnect.
@@ -121,9 +125,9 @@ What is **not** proven today:
   multi-hour soak. The 2,000-client real-WAN test failed the 15 Hz bar; its
   loss and jitter are still simulated inside the load client.
 - Human gameplay at 8,192 players.
-- The 24-entity, 8-thread protocol-8 mixed profile at 8,000 clients. It synced
-  3,082/8,000 at 6.71 Hz; 9 entities with 16 snapshot threads is the supported
-  single-host mixed profile. See [Capacity](docs/CAPACITY.md#protocol-8-mixed-8k-profile--supported-limit).
+- 8,000 clients on protocol 9 or older. Their full snapshots cost several times
+  more than state wire 10; the 24-entity, 8-thread protocol-8 profile synced only
+  3,082/8,000 at 6.71 Hz. See [Capacity](docs/CAPACITY.md#protocol-8-mixed-8k-profile--supported-limit).
 - An independent cryptographic audit.
 - Game-world placement of a handed-off player. The TCP transport moves and
   commits the signed entity between two shard processes; a game adapter still
@@ -317,6 +321,7 @@ flowchart TB
 | --- | --- |
 | `pnet-core` | Handshake, records, sessions, world, compact/game schemas, server, client, interest management, cells and shard runtime |
 | `pnet-server` | Server binary and CLI (shard mode, rendezvous with the cell planner) |
+| `pnet-script` | Lua 5.4 and JavaScript resources of the reference game server |
 | `pnet-load` | Real encrypted client swarm and sync verifier (crowds, movers, multi-shard transfers) |
 | `pnet-gns` | pnet as a drop-in GameNetworkingSockets (`libGameNetworkingSockets.so` / `.dll`) |
 | `vendor/praetor-rs` | Vendored hybrid post-quantum primitives used by `pnet-core` |
@@ -334,6 +339,8 @@ src/packet.rs        37-byte record layer and replay window
 src/handoff.rs       signed export tickets and the authority state machine
 src/handoff_transport.rs TCP import/commit/export control plane
 src/proto.rs         compact input/snapshot, reliable frames, fragmentation
+src/proto10.rs       game state wire 10: keyframes and deltas against confirmed frames
+src/inbox.rs         receive thread and its queue
 src/proto8.rs        mapping between the internal world and game protocol v8
 src/game_protocol.rs generic game wire schema (players, vehicles, NPCs, events)
 src/world.rs         authoritative world, spatial grid, ghosts, snapshot frame
@@ -485,6 +492,20 @@ On Windows, use Git Bash and add `.exe` if your shell does not do it for you:
 ./target/release/pnet-load.exe --help
 ```
 
+### Build flags
+
+Build release servers with the plain 64-bit Poly1305:
+
+```bash
+RUSTFLAGS="--cfg poly1305_force_soft" cargo build --release --bin pnet-server
+```
+
+Since Rust 1.97 the AVX2 version in the `poly1305` crate is not inlined, and
+our packets are short: sealing a 120-byte packet takes 0.6 us with the flag and
+2.1 us without it, which was over a fifth of a full server's CPU time. Both
+compute the same tag, so a server and a client can be built either way.
+The server logs what one packet costs when it starts.
+
 ### Create the server identity
 
 ```bash
@@ -595,18 +616,19 @@ pnet-server serve [options]
 | `--key` | `keys/server.key` | Server secret key |
 | `--join-public-key` | — | Require a signed join token; use `keys/join.pub` on a public shard |
 | `--allow-open` | off | Permit a non-loopback bind without a token; deliberate open test shards only |
-| `--protocol` | `compact` | `compact` or `game` (aliases: `full`, `protocol8`, `pnet8`) |
-| `--sessions` | `8192` | Slots to open, 1..8192; game mode is capped at 2,048 |
+| `--protocol` | `game` | `compact` or `game` (aliases: `full`, `protocol8`, `pnet8`) |
+| `--sessions` | `2048` | Slots to open, 1..8192 |
 | `--tick-hz` | `30` | Authoritative tick rate |
 | `--snapshot-hz` | `20` | Snapshot rate |
 | `--compress-snapshots` | off | Offer optional RLE snapshot compression to clients that advertise it |
 | `--metrics` | off | Serve Prometheus `/metrics` on a loopback port |
 | `--metrics-bind` | `127.0.0.1` | Metrics bind; a non-loopback address is refused |
 | `--metrics-port` | `39003` | Metrics port; needs the admin bearer token |
-| `--radius` | `80` | Player interest radius, metres |
-| `--entities` | `24` | Maximum players per snapshot; capped at 64 |
+| `--radius` | `350` | Player interest radius, metres (compact: `80`) |
+| `--entities` | `64` | Maximum players per snapshot (compact: `24`, capped at 64); protocol 9 clients get at most 64, or 32 above 200 players online |
 | `--vehicle-radius` | `450` | Vehicle interest radius, metres |
-| `--vehicles` | `48` | Maximum vehicles per snapshot; capped at 1,000 |
+| `--vehicles` | `128` | Maximum vehicles per snapshot (compact: `48`); protocol 9 clients get at most 128, or 64 above 200 players online |
+| `--no-state-v10` | off | Refuse protocol 10 clients. By default a game shard serves protocols 9 and 10 side by side |
 | `--snap-threads` | `8` | Parallel snapshot build/seal/send threads |
 | `--handshake-workers` | `8` | Handshake worker threads |
 | `--hs-per-ip` | `100000` | Handshake attempts per IP per second |
@@ -614,11 +636,11 @@ pnet-server serve [options]
 | `--name` | `Praetor Official` | Server name in Welcome |
 | `--report` | — | Write a JSON report on exit |
 | `--quiet` | off | Print only the final JSON report |
-| `--master-url` | — | Optional registry base URL |
-| `--master-token` | — | Registry token; or `PNET_MASTER_TOKEN` |
-| `--public-address` | — | Public `IP:port` sent to the registry |
-| `--region` | `Official` | Registry region label |
-| `--registry-name` | `Praetor Official` | Registry display name |
+| `--master-url` | — | Registry base URL; enables registration with that master |
+| `--master-token` | — | Optional registry token; or `PNET_MASTER_TOKEN` |
+| `--public-address` | auto | Public `IP:port`; default detects the public IP and uses `--port` |
+| `--region` | `Community` | Registry region label |
+| `--registry-name` | `--name` | Registry display name |
 | `--master-interval` | `30` | Registry heartbeat interval, seconds |
 
 For a public shard, lower `--hs-per-ip` to 16–64. The default is high because
@@ -1081,10 +1103,15 @@ Operating notes:
 - Set `--hs-per-ip` to 16–64 on a public address.
 - Use a firewall and a DDoS scrubbing layer before exposing a shard.
 - Do not run the server as root.
+- For many players raise the socket buffers: `sysctl -w
+  net.core.rmem_max=16777216 net.core.wmem_max=16777216` (keep it in
+  `/etc/sysctl.d/`). The server logs what the system granted at the start, and
+  `receive queue full` when it cannot keep up.
 - Keep `server.pub` with clients; never ship `server.key`.
-- A registry heartbeat is optional. Set `PNET_MASTER_TOKEN` in
-  `/etc/pnet/pnet.env` and add `--master-url` / `--public-address` only if you
-  run a registry service.
+- A registry heartbeat is optional. Add `--master-url` to register with a
+  master. Community servers can use `https://leonidamp.org/leonidamp` without
+  a token; HTTPS is verified with the normal webpki trust roots. The server
+  detects its public IP when `--public-address` is omitted.
 - Sessions rekey in place. To rotate the pinned server key, start a new shard
   with the new key and move clients in a controlled rollout.
 - Keep the admin and metrics ports on loopback; both require the admin token.
@@ -1115,6 +1142,8 @@ read-only mode and client configuration.
 ├── crates/
 │   ├── pnet-core/          transport, crypto, world, server, client, game schema
 │   ├── pnet-server/        server binary
+│   ├── pnet-script/        Lua and JavaScript resources for the server
+│   ├── pnet-gns/           drop-in GameNetworkingSockets
 │   ├── pnet-load/          encrypted client swarm and sync verifier
 │   └── pnet-mcp/           MCP control plane and network guard tools
 ├── vendor/
@@ -1160,8 +1189,9 @@ only.
   cross a TCP link between shard processes. A game adapter still owns mapping
   the committed entity into its world.
 - **One shard = 8,192 slots.**
-- **Game protocol max 2,048 players.** The transport can hold 8,192 compact
-  sessions; the full schema has a lower practical player cap.
+- **8,192 slots are a limit, not a promise.** A game shard starts with 2,048
+  (`--sessions`). What it can carry depends on the machine, the view limits and
+  how many clients still use protocol 9; see [`docs/CAPACITY.md`](docs/CAPACITY.md).
 - **Synthetic clients.** The swarm proves the transport and server loop; it is
   not a human gameplay soak test.
 - **Not audited.**

@@ -23,6 +23,7 @@ use pnet_core::game_backend::GameBackend;
 use pnet_core::handoff::{EntitySnapshot, HandoffManager, ShardId};
 use pnet_core::handoff_transport;
 use pnet_core::metrics::Metrics;
+use pnet_core::proto10::StateLimits;
 use pnet_core::rendezvous::Registry;
 use pnet_core::server::{HeartbeatConfig, Server, ServerConfig};
 
@@ -33,8 +34,13 @@ mod auth;
 mod backend;
 #[path = "legacy/charstore.rs"]
 mod charstore;
+#[path = "legacy/companion.rs"]
+mod companion;
 #[path = "legacy/database.rs"]
 mod database;
+/// Protocol 9: appearance, player damage and Lua/JavaScript resources. The
+/// same file the GNS server uses.
+mod extensions;
 mod metrics_http;
 #[path = "legacy/mods.rs"]
 mod mods;
@@ -176,15 +182,24 @@ struct ServeArgs {
     /// Offer the optional snapshot compressor to clients that advertise it.
     #[arg(long)]
     compress_snapshots: bool,
-    #[arg(long, default_value_t = 80.0)]
-    radius: f32,
-    #[arg(long, default_value_t = 24)]
-    entities: usize,
-    /// Protocol-8 vehicle interest radius and per-snapshot cap.
-    #[arg(long, default_value_t = 450.0)]
-    vehicle_radius: f32,
-    #[arg(long, default_value_t = 48)]
-    vehicles: usize,
+    /// Player interest radius in metres. Default: 350 game, 80 compact.
+    #[arg(long)]
+    radius: Option<f32>,
+    /// Most players in one snapshot. Default: 64 game, 24 compact. Protocol 9
+    /// clients get at most 64, or 32 above 200 players online.
+    #[arg(long)]
+    entities: Option<usize>,
+    /// Vehicle interest radius in metres (game protocol). Default 450.
+    #[arg(long)]
+    vehicle_radius: Option<f32>,
+    /// Most vehicles in one snapshot. Default: 128 game, 48 compact. Protocol 9
+    /// clients get at most 128, or 64 above 200 players online.
+    #[arg(long)]
+    vehicles: Option<usize>,
+    /// Refuse protocol 10 clients. Both protocols are served by default; the
+    /// game then joins with protocol 9 by itself.
+    #[arg(long)]
+    no_state_v10: bool,
     /// Parallel snapshot build+seal+send threads for this shard.
     #[arg(long, default_value_t = 8)]
     snap_threads: usize,
@@ -203,7 +218,8 @@ struct ServeArgs {
     report: Option<PathBuf>,
     #[arg(long)]
     quiet: bool,
-    /// Master registry base URL, for example http://127.0.0.1:39080.
+    /// Master registry base URL, for example https://leonidamp.org/leonidamp.
+    /// Omit on a private server to keep it off the public list.
     #[arg(long)]
     master_url: Option<String>,
     /// Ed25519 join-token verification key. Required on a public shard.
@@ -213,20 +229,23 @@ struct ServeArgs {
     /// deliberate open test shard.
     #[arg(long)]
     allow_open: bool,
-    /// Registry bearer token. Also read from PNET_MASTER_TOKEN.
+    /// Optional registry bearer token. Also read from PNET_MASTER_TOKEN.
+    /// Community servers do not need a token.
     #[arg(long, default_value = "")]
     master_token: String,
     /// Official registry header. Also read from
     /// PRAETOR_MASTER_OFFICIAL_TOKEN. Leave empty for a community shard.
     #[arg(long, default_value = "")]
     master_official_token: String,
-    /// Public IP and UDP port written to the registry.
+    /// Public IP and UDP port written to the registry. When omitted, the
+    /// public IP is detected automatically and this server's UDP port is used.
     #[arg(long)]
     public_address: Option<String>,
-    #[arg(long, default_value = "Official")]
+    #[arg(long, default_value = "Community")]
     region: String,
-    #[arg(long, default_value = "Praetor Official")]
-    registry_name: String,
+    /// Registry display name. Defaults to --name.
+    #[arg(long)]
+    registry_name: Option<String>,
     /// Version shown in the master list. Defaults to the pnet-server version.
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
     registry_version: String,
@@ -245,6 +264,18 @@ struct ServeArgs {
     /// Data-only JSON mods. Each may add welcome text and fixed vehicle spawns.
     #[arg(long, default_value = "mods")]
     mods_dir: PathBuf,
+    /// Lua/JavaScript resources: one folder each with a resource.json.
+    #[arg(long, default_value = "resources")]
+    resources: PathBuf,
+    /// Saved data of the resources (kvpSet), one JSON file per resource.
+    #[arg(long, default_value = "resource-data")]
+    resource_data: PathBuf,
+    /// Every character's appearance (protocol 9).
+    #[arg(long, default_value = "appearances.json")]
+    appearance_store: PathBuf,
+    /// Turn player versus player damage off.
+    #[arg(long)]
+    no_pvp: bool,
     /// Comma-separated names that get admin menus. Never taken from a client.
     #[arg(long, default_value = "")]
     admins: String,
@@ -623,6 +654,29 @@ fn database_url(args: &ServeArgs) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
+/// How far and how much one player sees, on both game protocols.
+fn view_limits(args: &ServeArgs) -> Result<StateLimits> {
+    let defaults = StateLimits::default();
+    let limits = StateLimits {
+        player_radius: args.radius.unwrap_or(defaults.player_radius),
+        max_players: args.entities.unwrap_or(defaults.max_players),
+        vehicle_radius: args.vehicle_radius.unwrap_or(defaults.vehicle_radius),
+        max_vehicles: args.vehicles.unwrap_or(defaults.max_vehicles),
+    };
+    for (flag, metres) in [
+        ("--radius", limits.player_radius),
+        ("--vehicle-radius", limits.vehicle_radius),
+    ] {
+        if !metres.is_finite() || metres <= 0.0 {
+            bail!("{flag} must be a distance above 0 metres, got {metres}");
+        }
+    }
+    if limits.max_players == 0 || limits.max_vehicles == 0 {
+        bail!("--entities and --vehicles must be at least 1");
+    }
+    Ok(limits)
+}
+
 fn run(args: ServeArgs) -> Result<()> {
     let protocol = Protocol::parse(&args.protocol)?;
     if args.sessions == 0 || args.sessions > pnet_core::world::SLOT_COUNT {
@@ -631,7 +685,7 @@ fn run(args: ServeArgs) -> Result<()> {
             pnet_core::world::SLOT_COUNT
         );
     }
-    let heartbeat = build_heartbeat(&args)?;
+    let state_limits = view_limits(&args)?;
     let secret = crypto::load_secret(&args.key)?;
     let join_public_key = match &args.join_public_key {
         Some(path) => Some(crypto::load_join_public(path)?),
@@ -647,6 +701,7 @@ fn run(args: ServeArgs) -> Result<()> {
             "a non-loopback bind needs --join-public-key PATH; use --allow-open only for a deliberate open test shard"
         );
     }
+    let heartbeat = build_heartbeat(&args)?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     {
@@ -658,6 +713,7 @@ fn run(args: ServeArgs) -> Result<()> {
     let mut initial_core = state::Core::new(args.name.clone(), args.starting_balance);
     initial_core.set_admins(&args.admins);
     initial_core.set_snapshot_hz(args.snapshot_hz.clamp(1, 60) as u16);
+    initial_core.set_view(state_limits);
     initial_core.set_vehicle_orphan_ms(args.vehicle_orphan_seconds.saturating_mul(1_000));
     initial_core.set_ac(
         args.ac_strikes,
@@ -770,12 +826,15 @@ fn run(args: ServeArgs) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("interest settings: {error}"))?;
 
     let backend = if protocol == Protocol::Game {
-        Some(Arc::new(PraetorBackend::new(
-            core.clone(),
-            auth_cache,
-            &manifests,
-            args.voice_range,
-        )))
+        let backend = PraetorBackend::new(core.clone(), auth_cache, &manifests, args.voice_range)
+            .with_extensions(extensions::ExtConfig {
+                appearance_store: Some(args.appearance_store.clone()),
+                resources_dir: Some(args.resources.clone()),
+                resource_data_dir: Some(args.resource_data.clone()),
+                pvp: !args.no_pvp,
+            });
+        backend.start_resources();
+        Some(Arc::new(backend))
     } else {
         None
     };
@@ -783,6 +842,17 @@ fn run(args: ServeArgs) -> Result<()> {
         .as_ref()
         .map(|backend| backend.clone() as Arc<dyn GameBackend>);
 
+    if protocol == Protocol::Game {
+        tracing::info!(
+            sessions = args.sessions,
+            "game protocols {}; each player sees up to {} players within {} m and {} vehicles within {} m",
+            if args.no_state_v10 { "9" } else { "9 and 10" },
+            state_limits.max_players,
+            state_limits.player_radius,
+            state_limits.max_vehicles,
+            state_limits.vehicle_radius
+        );
+    }
     let cfg = ServerConfig {
         bind: args.bind,
         port: args.port,
@@ -792,10 +862,18 @@ fn run(args: ServeArgs) -> Result<()> {
         compress_snapshots: args.compress_snapshots,
         rekey_records: pnet_core::packet::DEFAULT_REKEY_RECORDS,
         protocol,
-        radius_m: args.radius,
-        max_entities: args.entities.min(pnet_core::proto::MAX_ENTITIES),
-        vehicle_radius_m: args.vehicle_radius,
-        max_vehicles: args.vehicles.min(pnet_core::game_protocol::MAX_VEHICLES),
+        radius_m: args.radius.unwrap_or(80.0),
+        max_entities: args
+            .entities
+            .unwrap_or(24)
+            .min(pnet_core::proto::MAX_ENTITIES),
+        vehicle_radius_m: args.vehicle_radius.unwrap_or(450.0),
+        max_vehicles: args
+            .vehicles
+            .unwrap_or(48)
+            .min(pnet_core::game_protocol::MAX_VEHICLES),
+        state_v10: !args.no_state_v10,
+        state_limits,
         snapshot_threads: args.snap_threads,
         handshake_workers: args.handshake_workers,
         handshakes_per_ip: args.hs_per_ip,
@@ -827,24 +905,38 @@ fn run(args: ServeArgs) -> Result<()> {
 }
 
 fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
-    let Some(master_url) = args.master_url.clone() else {
+    let Some(master_url) = args
+        .master_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+    else {
         return Ok(None);
     };
+    if !(master_url.starts_with("http://") || master_url.starts_with("https://")) {
+        bail!("--master-url must start with http:// or https://");
+    }
     let token = if args.master_token.trim().is_empty() {
         env_token(&["PNET_MASTER_TOKEN", "PRAETOR_MASTER_TOKEN"]).unwrap_or_default()
     } else {
-        args.master_token.clone()
+        args.master_token.trim().to_string()
     };
-    if token.trim().is_empty() {
-        bail!("--master-url needs --master-token or PNET_MASTER_TOKEN");
-    }
     let address = args
         .public_address
-        .clone()
-        .context("--master-url needs --public-address (IP:port)")?;
-    address
-        .parse::<SocketAddr>()
-        .context("--public-address must be an IP and port")?;
+        .as_deref()
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(|address| {
+            let parsed: SocketAddr = address
+                .parse()
+                .context("--public-address must be an IP and port")?;
+            if parsed.port() == 0 || !pnet_core::is_public_ip(parsed.ip()) {
+                bail!("--public-address must be a public IP and port");
+            }
+            Ok(parsed.to_string())
+        })
+        .transpose()?;
     let public_key_path = args
         .public_key
         .clone()
@@ -865,16 +957,23 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
         ])
         .unwrap_or_default()
     } else {
-        args.master_official_token.clone()
+        args.master_official_token.trim().to_string()
     };
     Ok(Some(HeartbeatConfig {
         master_url,
         token,
         address,
-        name: args.registry_name.clone(),
+        port: args.port,
+        name: args
+            .registry_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&args.name)
+            .to_string(),
         region: args.region.clone(),
         interval_secs: args.master_interval,
-        official_token: (!official_token.trim().is_empty()).then_some(official_token),
+        official_token: (!official_token.is_empty()).then_some(official_token),
         version: args.registry_version.clone(),
         transport: "pnet".into(),
         public_key: BASE64.encode(public_key),

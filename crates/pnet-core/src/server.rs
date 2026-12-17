@@ -5,15 +5,16 @@
 //! address (SO_REUSEPORT on Linux); a single shard carries 8,192 sessions.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::game_backend::{AppFrame, GameBackend};
+use crate::inbox::Inbox;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,7 @@ use crate::packet::{
     TYPE_REL_ACK,
 };
 use crate::proto::{self, Input, Welcome};
+use crate::proto10::{self, Scratch, StateEncoder, StateFrame, StateLimits};
 use crate::proto8;
 use crate::session::{
     decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, PathCandidate, RelPolicy,
@@ -86,7 +88,19 @@ fn process_cpu_seconds() -> Option<f64> {
     process_cpu::seconds()
 }
 
-#[cfg(not(windows))]
+/// User plus system time from `/proc/self/stat`. Linux exposes it to user space
+/// in fixed 1/100 s ticks.
+#[cfg(target_os = "linux")]
+fn process_cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name may hold spaces and brackets; fields follow the last one.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let user: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user + system) as f64 / 100.0)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_cpu_seconds() -> Option<f64> {
     None
 }
@@ -94,6 +108,7 @@ fn process_cpu_seconds() -> Option<f64> {
 pub const DEFAULT_PORT: u16 = 39400;
 pub const SESSION_IDLE_MS: u64 = 20_000;
 pub const PENDING_TTL_MS: u64 = 10_000;
+const SOCKET_BUFFER: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -137,6 +152,11 @@ pub struct ServerConfig {
     /// Test-only count of inits that reached the verify decision.
     #[cfg(test)]
     verify_queue_seen: Option<Arc<AtomicUsize>>,
+    /// Accept game clients that ask for the protocol 10 state wire (Hello
+    /// version 10). Protocol 9 clients keep the full bincode snapshots.
+    pub state_v10: bool,
+    /// Protocol 10 interest limits.
+    pub state_limits: StateLimits,
     /// Full authoritative game core. When set, protocol-8 messages go to it
     /// instead of the small built-in world.
     pub backend: Option<Arc<dyn GameBackend>>,
@@ -187,6 +207,8 @@ impl Default for ServerConfig {
             verify_queue_gate: None,
             #[cfg(test)]
             verify_queue_seen: None,
+            state_v10: true,
+            state_limits: StateLimits::default(),
             backend: None,
             shutdown: None,
             metrics: None,
@@ -202,7 +224,11 @@ impl Default for ServerConfig {
 pub struct HeartbeatConfig {
     pub master_url: String,
     pub token: String,
-    pub address: String,
+    /// Explicit public IP and UDP port. `None` detects the public IP at
+    /// heartbeat time, refreshes it periodically, and joins it with `port`.
+    pub address: Option<String>,
+    /// UDP port used with the auto-detected public IP.
+    pub port: u16,
     pub name: String,
     pub region: String,
     pub interval_secs: u64,
@@ -223,6 +249,7 @@ pub struct ViolationReasons {
     pub non_finite: u64,
     pub out_of_bounds: u64,
     pub invalid_slot: u64,
+    pub weapon_out_of_range: u64,
     pub impossible_move: u64,
 }
 
@@ -232,6 +259,7 @@ impl ViolationReasons {
             crate::world::InputRejection::NonFinite => self.non_finite += 1,
             crate::world::InputRejection::OutOfBounds => self.out_of_bounds += 1,
             crate::world::InputRejection::InvalidSlot => self.invalid_slot += 1,
+            crate::world::InputRejection::WeaponOutOfRange => self.weapon_out_of_range += 1,
             crate::world::InputRejection::ImpossibleMove => self.impossible_move += 1,
         }
     }
@@ -274,6 +302,10 @@ pub struct ServerReport {
     pub violation_reasons: ViolationReasons,
     pub send_errors: u64,
     pub recv_errors: u64,
+    /// Datagrams refused because the packet loop was too far behind, and the
+    /// most that ever waited for it.
+    pub recv_dropped: u64,
+    pub recv_queue_peak: usize,
     pub reliable_sent: u64,
     pub reliable_retransmits: u64,
     pub world_players: usize,
@@ -282,9 +314,18 @@ pub struct ServerReport {
     pub snapshot_hz: u32,
     pub max_entities: usize,
     pub radius_m: f32,
+    pub snapshot_passes: u64,
     pub snapshot_pass_last_ms: u64,
+    pub snapshot_pass_p50_ms: f64,
+    pub snapshot_pass_p95_ms: f64,
     pub snapshot_pass_max_ms: u64,
     pub loop_lag_max_ms: u64,
+    /// What the packet loop did with its time over the whole run.
+    pub loop_pct: LoopPercent,
+    /// Process CPU over the run, percent of one core.
+    pub cpu_pct_avg: f64,
+    /// Protocol 10 state wire.
+    pub state10: State10Report,
     pub flow_loss_pct_avg: f64,
     pub flow_rate_hz_avg: f64,
     pub flow_cwnd_bytes_avg: f64,
@@ -313,11 +354,175 @@ pub struct ServerReport {
     /// Sessions closed by an essential queue overflow and by a reliable stall.
     pub reliable_queue_overflow_closed: u64,
     pub reliable_stall_closed: u64,
-    /// Snapshot passes, including passes that stopped on the time budget.
-    pub snapshot_passes: u64,
-    pub snapshot_partial_passes: u64,
     /// Multi-shard counters, when this server runs as a shard.
     pub shard: Option<crate::shard::ShardStats>,
+    /// `flow_paced` split: held by the loss-scaled rate, and by the window.
+    pub flow_paced_rate: u64,
+    pub flow_paced_window: u64,
+}
+
+/// Totals of the protocol 10 state wire since the server started.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct State10Report {
+    pub sessions: u64,
+    pub keyframes: u64,
+    pub deltas: u64,
+    /// Keyframes repeated because no ACK came in time.
+    pub key_resends: u64,
+    pub acks: u64,
+    pub nacks: u64,
+    /// Frames cut to lower caps to fit the fragment limit.
+    pub shrunk: u64,
+    pub key_bytes: u64,
+    pub delta_bytes: u64,
+    pub header_bytes: u64,
+    pub player_bytes: u64,
+    pub vehicle_bytes: u64,
+    pub npc_bytes: u64,
+    /// Time on the packet loop to copy and index the shared frame.
+    pub build_us_avg: f64,
+    pub build_us_max: u64,
+}
+
+impl State10Report {
+    /// Add one worker's counts. ACKs, NACKs and build times are counted on the
+    /// packet loop, not by workers.
+    fn add(&mut self, other: &State10Report) {
+        self.keyframes += other.keyframes;
+        self.deltas += other.deltas;
+        self.key_resends += other.key_resends;
+        self.shrunk += other.shrunk;
+        self.key_bytes += other.key_bytes;
+        self.delta_bytes += other.delta_bytes;
+        self.header_bytes += other.header_bytes;
+        self.player_bytes += other.player_bytes;
+        self.vehicle_bytes += other.vehicle_bytes;
+        self.npc_bytes += other.npc_bytes;
+    }
+}
+
+/// What the packet loop does with its time. One thread does all of it, so a
+/// server at its limit shows here what to make faster: `idle` is near zero then.
+#[derive(Clone, Copy, Default, Debug)]
+struct LoopTime {
+    /// Opening, checking and applying what the players sent, and joins.
+    packets: Duration,
+    /// The game rules, the scripts' results and events.
+    tick: Duration,
+    /// Building the state and waiting for the snapshot workers.
+    snapshots: Duration,
+    /// Reliable repeats, protocol 9 NPC updates, housekeeping and this status.
+    other: Duration,
+    idle: Duration,
+}
+
+/// The shares of `LoopTime`, in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LoopPercent {
+    pub packets: f64,
+    pub tick: f64,
+    pub snapshots: f64,
+    pub other: f64,
+    pub idle: f64,
+}
+
+impl LoopTime {
+    fn since(&self, before: &Self) -> Self {
+        Self {
+            packets: self.packets.saturating_sub(before.packets),
+            tick: self.tick.saturating_sub(before.tick),
+            snapshots: self.snapshots.saturating_sub(before.snapshots),
+            other: self.other.saturating_sub(before.other),
+            idle: self.idle.saturating_sub(before.idle),
+        }
+    }
+
+    fn percent(&self) -> LoopPercent {
+        let total = self.packets + self.tick + self.snapshots + self.other + self.idle;
+        let share = |part: Duration| {
+            let percent = part.as_secs_f64() * 100.0 / total.as_secs_f64().max(1e-9);
+            (percent * 10.0).round() / 10.0
+        };
+        LoopPercent {
+            packets: share(self.packets),
+            tick: share(self.tick),
+            snapshots: share(self.snapshots),
+            other: share(self.other),
+            idle: share(self.idle),
+        }
+    }
+}
+
+struct LoopClock(Instant);
+
+impl LoopClock {
+    /// Books the time since the last lap.
+    fn lap(&mut self, part: &mut Duration) {
+        let now = Instant::now();
+        *part += now - self.0;
+        self.0 = now;
+    }
+}
+
+/// Snapshot pass durations in 0.1 ms buckets; the last bucket holds the rest.
+struct PassHistogram {
+    buckets: Vec<u64>,
+    count: u64,
+}
+
+impl PassHistogram {
+    const BUCKETS: usize = 5_000;
+
+    fn new() -> Self {
+        Self {
+            buckets: vec![0; Self::BUCKETS],
+            count: 0,
+        }
+    }
+
+    fn record(&mut self, elapsed: Duration) {
+        let bucket = (elapsed.as_micros() / 100) as usize;
+        self.buckets[bucket.min(Self::BUCKETS - 1)] += 1;
+        self.count += 1;
+    }
+
+    /// Upper edge of the bucket that holds this percentile, in milliseconds.
+    fn percentile_ms(&self, percent: u64) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let rank = (self.count * percent).div_ceil(100).max(1);
+        let mut seen = 0;
+        let bucket = self.buckets.iter().position(|count| {
+            seen += count;
+            seen >= rank
+        });
+        (bucket.unwrap_or(Self::BUCKETS - 1) + 1) as f64 / 10.0
+    }
+}
+
+/// What one snapshot worker did in one pass.
+#[derive(Clone, Copy, Default)]
+struct PassStats {
+    sent: u64,
+    bytes: u64,
+    errors: u64,
+    deltas: u64,
+    compressed: u64,
+    prioritized: u64,
+    state10: State10Report,
+}
+
+impl PassStats {
+    fn add(&mut self, other: &PassStats) {
+        self.sent += other.sent;
+        self.bytes += other.bytes;
+        self.errors += other.errors;
+        self.deltas += other.deltas;
+        self.compressed += other.compressed;
+        self.prioritized += other.prioritized;
+        self.state10.add(&other.state10);
+    }
 }
 
 struct Pending {
@@ -382,6 +587,8 @@ struct Counters {
     violation_reasons: ViolationReasons,
     send_errors: u64,
     recv_errors: u64,
+    recv_dropped: u64,
+    recv_queue_peak: usize,
     sessions_peak: usize,
     priority_snapshots: u64,
     reliable_overflow_closed: u64,
@@ -397,8 +604,9 @@ struct Counters {
     welcome_ack_us_max: u64,
     reliable_queue_overflow_closed: u64,
     reliable_stall_closed: u64,
-    snapshot_passes: u64,
-    snapshot_partial_passes: u64,
+    state10: State10Report,
+    state10_build_us: u64,
+    state10_builds: u64,
 }
 
 pub struct Server {
@@ -446,18 +654,31 @@ pub struct Server {
     status_cpu_secs: Option<f64>,
     snapshot_lag_last_ms: u64,
     /// First slot of the next time-budgeted snapshot pass.
-    snapshot_cursor: usize,
     snapshot_pass_last_ms: u64,
     snapshot_pass_max_ms: u64,
     loop_lag_max_ms: u64,
     shard: Option<crate::shard::ShardLink>,
+    loop_time: LoopTime,
+    status_loop_time: LoopTime,
+    pass_times: PassHistogram,
+    /// Snapshot passes so far. Numbers protocol 10 frames, so it must move on
+    /// every pass even when the world tick does not.
+    pass_number: u32,
+    /// The last pass served protocol 10 sessions from a shared frame.
+    state10_live: bool,
+    start_cpu_secs: Option<f64>,
+    /// Sessions in `slots`, so a join does not count all 8,192.
+    live_sessions: usize,
+    next_drop_log_ms: u64,
+    /// Slot of every backend player, see `slot_of_player`.
+    player_slots: HashMap<u64, u32>,
 }
 
 impl Server {
     pub fn new(cfg: ServerConfig, server_sk: Vec<u8>) -> Result<Self> {
         if cfg.protocol == Protocol::Game && cfg.max_sessions > crate::game_protocol::MAX_PLAYERS {
             bail!(
-                "game protocol supports at most {} sessions; set --sessions 2048 or lower",
+                "game protocol supports at most {0} sessions; set --sessions {0} or lower",
                 crate::game_protocol::MAX_PLAYERS
             );
         }
@@ -473,8 +694,24 @@ impl Server {
         };
         let socket = UdpSocket::bind(addr)?;
         let sref = SockRef::from(&socket);
-        let _ = sref.set_recv_buffer_size(16 * 1024 * 1024);
-        let _ = sref.set_send_buffer_size(16 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(SOCKET_BUFFER);
+        let _ = sref.set_send_buffer_size(SOCKET_BUFFER);
+        // The system grants less without an error. The receive thread makes up
+        // for a small receive buffer; nothing does for the send side.
+        let recv_buffer = sref.recv_buffer_size().unwrap_or(0);
+        let send_buffer = sref.send_buffer_size().unwrap_or(0);
+        tracing::info!(recv_buffer, send_buffer, "socket buffers in bytes");
+        tracing::info!(
+            nanoseconds = crate::packet::seal_cost_ns(),
+            "encrypting one packet (about 600 is normal, 2,000 means a build without the poly1305_force_soft flag, see README.md)"
+        );
+        if cfg.max_sessions > 256 && send_buffer < SOCKET_BUFFER / 4 {
+            tracing::warn!(
+                "the system limits the socket send buffer to {} KB; for many players raise it, on Linux with \
+                 sysctl -w net.core.wmem_max={SOCKET_BUFFER} net.core.rmem_max={SOCKET_BUFFER}",
+                send_buffer / 1024
+            );
+        }
         socket.set_nonblocking(true)?;
         let local = socket.local_addr()?;
 
@@ -626,7 +863,6 @@ impl Server {
             },
             next_tick_ms: 0,
             next_snapshot_ms: 0,
-            snapshot_cursor: 0,
             next_reliable_ms: 0,
             next_npc_ms: 0,
             next_sweep_ms: 0,
@@ -640,6 +876,15 @@ impl Server {
             snapshot_pass_max_ms: 0,
             loop_lag_max_ms: 0,
             shard,
+            loop_time: LoopTime::default(),
+            status_loop_time: LoopTime::default(),
+            pass_times: PassHistogram::new(),
+            pass_number: 0,
+            state10_live: false,
+            start_cpu_secs: process_cpu_seconds(),
+            live_sessions: 0,
+            next_drop_log_ms: 0,
+            player_slots: HashMap::new(),
         })
     }
 
@@ -648,9 +893,10 @@ impl Server {
     }
 
     pub fn run(mut self) -> Result<ServerReport> {
-        // A token-bearing init is larger than a data record. Keep the receive
-        // buffer at least as large as the largest accepted handshake.
-        let mut buf = vec![0u8; MAX_DATAGRAM.max(crypto::MAX_INIT_LEN) + 64];
+        // A token-bearing init is larger than a data record. Accept datagrams
+        // at least as large as the largest handshake.
+        let inbox = Inbox::start(&self.socket, MAX_DATAGRAM.max(crypto::MAX_INIT_LEN))?;
+        let mut clock = LoopClock(Instant::now());
         loop {
             if self
                 .shutdown
@@ -661,32 +907,37 @@ impl Server {
             }
             let now = self.now_ms();
             let mut received = 0usize;
-            // Bounded batch: a greedy drain starves the 20 Hz snapshot pass
-            // when 8,000 clients are sending 10 Hz inputs.
-            for _ in 0..4096 {
-                match self.socket.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        received += 1;
-                        self.counters.packets_in += 1;
-                        self.counters.bytes_in += n as u64;
-                        self.handle(&mut buf[..n], from, now);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::ConnectionReset
-                            || error.kind() == io::ErrorKind::ConnectionAborted =>
-                    {
-                        continue;
-                    }
-                    Err(_) => {
-                        self.counters.recv_errors += 1;
-                        break;
-                    }
-                }
+            // Everything that waited, but not what arrives meanwhile: that would
+            // starve the snapshot pass. A fixed number per round is worse on a
+            // full server: the queue then stays full, every packet is old, and
+            // the flow control takes the delay for a bad link.
+            let batch = inbox.waiting();
+            while received < batch {
+                let Some(mut packet) = inbox.next() else {
+                    break;
+                };
+                received += 1;
+                self.counters.packets_in += 1;
+                self.counters.bytes_in += packet.data.len() as u64;
+                self.handle(&mut packet.data, packet.from, now);
             }
+            self.counters.recv_errors = inbox.errors();
+            self.counters.recv_queue_peak = inbox.peak();
+            let dropped = inbox.dropped();
+            if dropped > self.counters.recv_dropped && now >= self.next_drop_log_ms {
+                self.next_drop_log_ms = now + 10_000;
+                tracing::warn!(
+                    dropped,
+                    loop_lag_max_ms = self.loop_lag_max_ms,
+                    snapshot_pass_ms = self.snapshot_pass_last_ms,
+                    "receive queue full: this server cannot keep up with its players"
+                );
+            }
+            self.counters.recv_dropped = dropped;
             self.drain_verify_results(now);
             self.drain_results(now);
             self.shard_step(now);
+            clock.lap(&mut self.loop_time.packets);
             if now >= self.next_tick_ms {
                 if let Some(backend) = self.backend.clone() {
                     self.backend_tick = self.backend_tick.wrapping_add(1);
@@ -697,28 +948,29 @@ impl Server {
                 }
                 self.next_tick_ms = now + (1000 / self.cfg.tick_hz.max(1)) as u64;
             }
+            clock.lap(&mut self.loop_time.tick);
             if now >= self.next_snapshot_ms {
                 let behind = now.saturating_sub(self.next_snapshot_ms);
                 self.snapshot_lag_last_ms = behind;
                 self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind);
                 self.send_snapshots(now);
-                let snapshot_interval = (1000 / self.cfg.snapshot_hz.max(1)) as u64;
-                // A pass that stopped on its time budget resumes on the next
-                // loop, after the packet drain, instead of blocking the socket.
-                self.next_snapshot_ms = if self.snapshot_cursor == 0 {
-                    now + snapshot_interval
+                // Stay on the schedule's own grid. Counting the next interval
+                // from the (late) loop pass lost up to a millisecond each time.
+                let period = (1000 / self.cfg.snapshot_hz.max(1)) as u64;
+                self.next_snapshot_ms = if behind < period {
+                    self.next_snapshot_ms + period
                 } else {
-                    now
+                    now + period
                 };
             }
+            clock.lap(&mut self.loop_time.snapshots);
             if now >= self.next_reliable_ms {
                 self.send_reliable(now);
                 self.next_reliable_ms = now + 50;
             }
             if now >= self.next_npc_ms {
                 if let Some(backend) = self.backend.clone() {
-                    let frames = backend.periodic();
-                    self.emit_frames(frames, now);
+                    self.send_periodic(backend.as_ref(), now);
                 } else {
                     self.send_npc_snapshots(now);
                 }
@@ -741,12 +993,14 @@ impl Server {
                 self.publish_metrics();
                 self.next_status_ms = now + 1000;
             }
+            clock.lap(&mut self.loop_time.other);
             if self.cfg.seconds > 0 && now >= self.cfg.seconds * 1000 {
                 break;
             }
             if received == 0 {
                 thread::sleep(Duration::from_micros(200));
             }
+            clock.lap(&mut self.loop_time.idle);
         }
         self.publish_metrics();
         if let Some(link) = self.shard.as_mut() {
@@ -847,6 +1101,8 @@ impl Server {
             violation_reasons: self.counters.violation_reasons,
             send_errors: self.counters.send_errors,
             recv_errors: self.counters.recv_errors,
+            recv_dropped: self.counters.recv_dropped,
+            recv_queue_peak: self.counters.recv_queue_peak,
             reliable_sent: self
                 .slots
                 .iter()
@@ -876,9 +1132,18 @@ impl Server {
             snapshot_hz: self.cfg.snapshot_hz,
             max_entities: self.cfg.max_entities,
             radius_m: self.cfg.radius_m,
+            snapshot_passes: self.pass_times.count,
             snapshot_pass_last_ms: self.snapshot_pass_last_ms,
+            snapshot_pass_p50_ms: self.pass_times.percentile_ms(50),
+            snapshot_pass_p95_ms: self.pass_times.percentile_ms(95),
             snapshot_pass_max_ms: self.snapshot_pass_max_ms,
             loop_lag_max_ms: self.loop_lag_max_ms,
+            loop_pct: self.loop_time.percent(),
+            cpu_pct_avg: match (process_cpu_seconds(), self.start_cpu_secs) {
+                (Some(now), Some(start)) => (now - start) * 100_000.0 / self.now_ms().max(1) as f64,
+                _ => 0.0,
+            },
+            state10: self.state10_report(),
             flow_loss_pct_avg: flow.0,
             flow_rate_hz_avg: flow.1,
             flow_cwnd_bytes_avg: flow.2,
@@ -909,9 +1174,40 @@ impl Server {
             welcome_ack_us_max: self.counters.welcome_ack_us_max,
             reliable_queue_overflow_closed: self.counters.reliable_queue_overflow_closed,
             reliable_stall_closed: self.counters.reliable_stall_closed,
-            snapshot_passes: self.counters.snapshot_passes,
-            snapshot_partial_passes: self.counters.snapshot_partial_passes,
             shard: self.shard.as_ref().map(|link| link.stats.clone()),
+            flow_paced_rate: self.paced_split().0,
+            flow_paced_window: self.paced_split().1,
+        }
+    }
+
+    /// The tick of the world in use: the backend's when there is one.
+    fn current_tick(&self) -> u64 {
+        if self.backend.is_some() {
+            self.backend_tick
+        } else {
+            self.world.tick
+        }
+    }
+
+    fn paced_split(&self) -> (u64, u64) {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|session| session.flow.paced_split())
+            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+    }
+
+    fn state10_report(&self) -> State10Report {
+        let builds = self.counters.state10_builds.max(1) as f64;
+        State10Report {
+            sessions: self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|session| session.joined && session.state10.is_some())
+                .count() as u64,
+            build_us_avg: (self.counters.state10_build_us as f64 / builds).round(),
+            ..self.counters.state10
         }
     }
 
@@ -996,6 +1292,9 @@ impl Server {
         metrics
             .recv_errors
             .store(self.counters.recv_errors, Relaxed);
+        metrics
+            .recv_dropped
+            .store(self.counters.recv_dropped, Relaxed);
         let (reliable_sent, reliable_retransmits) = self
             .slots
             .iter()
@@ -1019,7 +1318,21 @@ impl Server {
             self.world.count()
         };
         metrics.world_players.store(players as u64, Relaxed);
-        metrics.tick.store(self.world.tick, Relaxed);
+        metrics.tick.store(self.current_tick(), Relaxed);
+        let state10 = self.state10_report();
+        metrics.state10_sessions.store(state10.sessions, Relaxed);
+        metrics.state10_keyframes.store(state10.keyframes, Relaxed);
+        metrics.state10_deltas.store(state10.deltas, Relaxed);
+        metrics
+            .state10_key_resends
+            .store(state10.key_resends, Relaxed);
+        metrics.state10_nacks.store(state10.nacks, Relaxed);
+        metrics
+            .state10_bytes
+            .store(state10.key_bytes + state10.delta_bytes, Relaxed);
+        metrics
+            .snapshot_pass_p95_us
+            .store((self.pass_times.percentile_ms(95) * 1000.0) as u64, Relaxed);
         metrics
             .snapshot_pass_last_ms
             .store(self.snapshot_pass_last_ms, Relaxed);
@@ -1069,7 +1382,7 @@ impl Server {
 
     fn print_status(&mut self, now: u64) {
         let elapsed_ms = now.saturating_sub(self.status_last_ms).max(1);
-        let tick_delta = self.world.tick.saturating_sub(self.status_last_tick);
+        let tick_delta = self.current_tick().saturating_sub(self.status_last_tick);
         let tick_hz_actual = tick_delta as f64 * 1000.0 / elapsed_ms as f64;
         let flow = self.flow_averages();
         let cpu_now = process_cpu_seconds();
@@ -1097,6 +1410,8 @@ impl Server {
                 "events_dropped": link.stats.events_dropped,
             })
         });
+        let state10 = self.state10_report();
+        let paced = self.paced_split();
         let status = serde_json::json!({
             "event": "status",
             "uptime_ms": now,
@@ -1110,6 +1425,8 @@ impl Server {
             "migrations": self.counters.migrations,
             "packets_in": self.counters.packets_in,
             "packets_out": self.counters.packets_out,
+            "recv_dropped": self.counters.recv_dropped,
+            "recv_queue_peak": self.counters.recv_queue_peak,
             "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "mbps_out": (self.counters.bytes_out as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "inputs": self.counters.inputs,
@@ -1117,8 +1434,10 @@ impl Server {
             "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
             "snapshot_lag_ms": self.snapshot_lag_last_ms,
             "snapshot_pass_ms": self.snapshot_pass_last_ms,
+            "snapshot_pass_p95_ms": self.pass_times.percentile_ms(95),
             "loop_lag_max_ms": self.loop_lag_max_ms,
-            "tick": self.world.tick,
+            "loop_pct": self.loop_time.since(&self.status_loop_time).percent(),
+            "tick": self.current_tick(),
             "tick_hz_actual": (tick_hz_actual * 100.0).round() / 100.0,
             "flow_loss_pct_avg": (flow.0 * 100.0).round() / 100.0,
             "flow_rate_hz_avg": (flow.1 * 100.0).round() / 100.0,
@@ -1136,13 +1455,16 @@ impl Server {
             "join_us_max": self.counters.join_us_max,
             "welcome_sent": self.counters.welcome_sent,
             "welcome_acked": self.counters.welcome_acked,
-            "snapshot_passes": self.counters.snapshot_passes,
-            "snapshot_partial": self.counters.snapshot_partial_passes,
+            "snapshot_passes": self.pass_times.count,
             "shard": shard_status,
+            "flow_paced_rate": paced.0,
+            "flow_paced_window": paced.1,
+            "state10": state10,
         });
         println!("{status}");
+        self.status_loop_time = self.loop_time;
         self.status_last_ms = now;
-        self.status_last_tick = self.world.tick;
+        self.status_last_tick = self.current_tick();
         if cpu_now.is_some() {
             self.status_cpu_secs = cpu_now;
         }
@@ -1268,6 +1590,8 @@ impl Server {
                                 return;
                             }
                             if self.backend.is_some() {
+                                session.inputs += 1;
+                                self.counters.inputs += 1;
                                 ready.push((proto::KIND_APP8, body[1..].to_vec()));
                             } else if let Some(proto8::ClientMessage::Player(player)) =
                                 proto8::decode_client(&body[1..])
@@ -1332,6 +1656,34 @@ impl Server {
                                 session.force_keyframe = true;
                                 self.counters.snapshot_nacks += 1;
                             }
+                        }
+                        proto10::KIND_STATE_ACK => {
+                            if let (Some(encoder), Some(number)) =
+                                (session.state10.as_mut(), proto10::decode_feedback(body))
+                            {
+                                let before = encoder.stats.acks;
+                                encoder.on_ack(number);
+                                self.counters.state10.acks += encoder.stats.acks - before;
+                            }
+                        }
+                        proto10::KIND_STATE_NACK => {
+                            if let (Some(encoder), Some(number)) =
+                                (session.state10.as_mut(), proto10::decode_feedback(body))
+                            {
+                                tracing::debug!(
+                                    player = session.player_id,
+                                    wanted = number,
+                                    base = ?encoder.base_number(),
+                                    "client lost its state keyframe; sending a new one"
+                                );
+                                encoder.on_nack(number);
+                                self.counters.state10.nacks += 1;
+                            }
+                        }
+                        proto::KIND_BYE => {
+                            session.leaving = true;
+                            // Run the normal leave path on this loop pass.
+                            self.next_house_ms = now;
                         }
                         proto::KIND_PING => {
                             if body.len() >= 5 {
@@ -1419,9 +1771,34 @@ impl Server {
         else {
             return;
         };
-        if version != pnet_core_protocol_version() {
-            self.reject_join(slot, "protocol mismatch", now);
+        // Check before `backend.join`: a second Hello must not create a second
+        // player that no session owns and nothing ever removes.
+        if self.slots[slot as usize]
+            .as_ref()
+            .map_or(true, |session| session.joined)
+        {
             return;
+        }
+        let state10 = self.cfg.state_v10 && version == proto10::STATE10_VERSION;
+        if version != pnet_core_protocol_version() && !state10 {
+            tracing::info!(
+                slot,
+                client = version,
+                server = pnet_core_protocol_version(),
+                state_v10 = self.cfg.state_v10,
+                "join refused: protocol mismatch"
+            );
+            // The bridge looks for the words "protocol mismatch".
+            let reason = format!(
+                "protocol mismatch: this server speaks {}{}, the game sent {version}",
+                pnet_core_protocol_version(),
+                if self.cfg.state_v10 { " and 10" } else { "" }
+            );
+            self.reject_join(slot, &reason, now);
+            return;
+        }
+        if let Some(session) = self.slots[slot as usize].as_mut() {
+            session.state10 = state10.then(Box::<StateEncoder>::default);
         }
         if let Some(backend) = self.backend.clone() {
             // A retried Hello for a session that already has a Welcome must
@@ -1458,6 +1835,7 @@ impl Server {
                 }
                 session.player_id = ticket.player_id;
                 session.name = ticket.name;
+                self.player_slots.insert(ticket.player_id, slot);
                 session.welcome_acked = false;
                 session.welcome_at_ms = now;
                 session.welcome_msg_id = session.rel_tx.enqueue(
@@ -1512,19 +1890,19 @@ impl Server {
         if self.cfg.protocol != Protocol::Game {
             return;
         }
-        let (player_id, name, joined) = match self.slots.get(slot as usize).and_then(|s| s.as_ref())
-        {
-            Some(session) => (session.player_id, session.name.clone(), session.joined),
-            None => return,
+        let player_id = match self.slots.get(slot as usize).and_then(|s| s.as_ref()) {
+            Some(session) if session.joined => session.player_id,
+            _ => return,
         };
-        if !joined {
-            return;
-        }
         if let Some(backend) = self.backend.clone() {
             let frames = backend.message(player_id, body);
             self.emit_frames(frames, now);
             return;
         }
+        let name = match self.slots[slot as usize].as_ref() {
+            Some(session) => session.name.clone(),
+            None => return,
+        };
         let Some(message) = proto8::decode_client(body) else {
             return;
         };
@@ -1588,6 +1966,11 @@ impl Server {
             proto8::ClientMessage::Hello { .. }
             | proto8::ClientMessage::Player(_)
             | proto8::ClientMessage::VoicePcm { .. } => {}
+            // Protocol 9 appearance, damage and script messages need the full
+            // game backend; the built-in world ignores them.
+            proto8::ClientMessage::SetAppearance(_)
+            | proto8::ClientMessage::Damage(_)
+            | proto8::ClientMessage::ScriptEvent { .. } => {}
         }
     }
 
@@ -1738,10 +2121,11 @@ impl Server {
         }
         let server_ms = self.unix_start_ms + now;
         for index in 0..self.slots.len() {
-            let joined = self.slots[index]
+            // Protocol 10 sessions get NPCs in their state frame.
+            let wants_batch = self.slots[index]
                 .as_ref()
-                .is_some_and(|session| session.joined);
-            if !joined {
+                .is_some_and(|session| session.joined && session.state10.is_none());
+            if !wants_batch {
                 continue;
             }
             let Some(batch) = self.world.npc_snapshot(index as u32, server_ms) else {
@@ -1787,23 +2171,45 @@ impl Server {
         }
     }
 
+    /// The backend's 10 Hz channel. Protocol 10 sessions get their NPCs in the
+    /// state frame, so their `NpcSnapshot` messages are dropped here, and the
+    /// call itself is skipped when every player is on protocol 10.
+    fn send_periodic(&mut self, backend: &dyn GameBackend, now: u64) {
+        let live10 = self.state10_live;
+        let on10 = |session: &&Session| session.state10.is_some() && live10;
+        let joined = || self.slots.iter().flatten().filter(|s| s.joined);
+        if joined().next().is_some() && joined().all(|s| on10(&s)) {
+            return;
+        }
+        let on_state10: HashSet<u64> = joined().filter(on10).map(|s| s.player_id).collect();
+        let mut frames = backend.periodic();
+        if !on_state10.is_empty() {
+            let tag = NPC_SNAPSHOT_TAG.to_le_bytes();
+            frames.retain(|frame| {
+                !(frame.data.starts_with(&tag)
+                    && frame.target.is_some_and(|id| on_state10.contains(&id)))
+            });
+        }
+        self.emit_frames(frames, now);
+    }
+
     /// Send backend application frames. A targeted frame resolves the
     /// authoritative player id to the current transport slot, so a recycled
     /// slot can never receive another player's event.
+    /// Where a backend player's session is. The map is a hint: the session in
+    /// that slot has the last word.
+    fn slot_of_player(&self, player_id: u64) -> Option<usize> {
+        let index = *self.player_slots.get(&player_id)? as usize;
+        self.slots[index]
+            .as_ref()
+            .filter(|session| session.joined && session.player_id == player_id)
+            .map(|_| index)
+    }
+
     fn emit_frames(&mut self, frames: Vec<AppFrame>, now: u64) {
         for frame in frames {
             let targets: Vec<usize> = match frame.target {
-                Some(player_id) => self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, session)| {
-                        session
-                            .as_ref()
-                            .filter(|session| session.joined && session.player_id == player_id)
-                            .map(|_| index)
-                    })
-                    .collect(),
+                Some(player_id) => self.slot_of_player(player_id).into_iter().collect(),
                 None => self
                     .slots
                     .iter()
@@ -2021,15 +2427,21 @@ impl Server {
     fn on_confirm(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
         if !self.pending.contains_key(&addr) {
             // A retransmitted confirm after the session exists: resend Welcome.
+            // A game session joins through its Hello and nothing else: that is
+            // where the version, the name and the account token are checked.
+            // Answering here before the Hello used to admit the client as the
+            // placeholder id `slot + 1`, which can be another online player.
             if let Some((slot, _)) = self.recent.get(&addr).copied() {
-                let exists = self.slots[slot as usize]
-                    .as_ref()
-                    .map(|s| s.addr == addr)
-                    .unwrap_or(false);
-                // Compact clients rely on this repeat; game clients have a
-                // reliable Welcome and retry Hello instead. Re-sending here
-                // doubled every game Welcome during the 8k join wave.
-                if exists && self.cfg.protocol == Protocol::Compact {
+                // The client repeats its confirm until it has the Welcome, and
+                // the reliable channel repeats the Welcome by itself. Another
+                // copy only helps when the channel has nothing left to send.
+                let resend = self.slots[slot as usize].as_ref().is_some_and(|session| {
+                    session.addr == addr
+                        && session.rel_tx.pending() == 0
+                        && now.saturating_sub(session.last_welcome_ms) >= 1_000
+                        && (session.joined || self.cfg.protocol == Protocol::Compact)
+                });
+                if resend {
                     self.send_welcome(slot, now);
                 }
             }
@@ -2084,13 +2496,17 @@ impl Server {
             // Globally unique across the region: the id travels with handoffs.
             session.player_id = link.player_id_for(pending.slot);
         }
+        if self.backend.is_some() {
+            // The backend names its players. Until it does, this is nobody.
+            session.player_id = 0;
+        }
         self.slots[pending.slot as usize] = Some(session);
         // The session now owns the slot; do not put it back on the free list.
         self.reserved[pending.slot as usize] = false;
         self.recent.insert(addr, (pending.slot, now));
         self.counters.handshakes += 1;
-        let current = self.slots.iter().filter(|s| s.is_some()).count();
-        self.counters.sessions_peak = self.counters.sessions_peak.max(current);
+        self.live_sessions += 1;
+        self.counters.sessions_peak = self.counters.sessions_peak.max(self.live_sessions);
         if self.cfg.protocol == Protocol::Compact {
             self.send_welcome(pending.slot, now);
         }
@@ -2234,127 +2650,113 @@ impl Server {
     }
 
     fn send_snapshots(&mut self, now: u64) {
-        const SNAPSHOT_BUDGET_MS: u128 = 15;
-        const SNAPSHOT_BATCH: usize = 64;
-        // A full 2,048 pass took 352 ms and blocked packet intake. Budget the
-        // production cap too: a 256-session batch took up to 26 ms in the local
-        // 2k check. The scale-test cap keeps the tighter 64-session batch.
-        const SNAPSHOT_BUDGET_AT_CAP: usize = 2_048;
-        const SNAPSHOT_BATCH_AT_CAP: usize = 256;
-        let span = tracing::debug_span!(
-            "snapshot_pass",
-            sessions = self.slots.len(),
-            threads = self.cfg.snapshot_threads
-        );
+        // Split the work over live sessions, not over slots: slots fill from
+        // zero, so a split over all 8,192 gave 2,000 players to one worker.
+        let mut live: Vec<(u32, &mut Session)> = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, session)| {
+                let session = session.as_mut()?;
+                (session.confirmed && session.joined).then_some((slot as u32, session))
+            })
+            .collect();
+        let threads = self
+            .cfg
+            .snapshot_threads
+            .clamp(1, 32)
+            .min(live.len().div_ceil(MIN_SESSIONS_PER_WORKER).max(1));
+        let span = tracing::debug_span!("snapshot_pass", sessions = live.len(), threads);
         let _enter = span.enter();
         let pass_start = Instant::now();
         let server_ms = self.unix_start_ms + now;
-        self.world.rebuild_grid();
-        let frame = self.world.frame(now);
-        let threads = self.cfg.snapshot_threads.clamp(1, 32);
-        let total = self.slots.len();
-        if total == 0 {
-            return;
-        }
-        let mut cursor = self.snapshot_cursor % total;
-        let mut processed = 0usize;
-        let at_cap = self.cfg.max_sessions as usize >= SNAPSHOT_BUDGET_AT_CAP;
-        let budget = if at_cap {
-            SNAPSHOT_BUDGET_MS
-        } else {
-            u128::MAX
-        };
-        let batch = if self.cfg.max_sessions as usize == SNAPSHOT_BUDGET_AT_CAP {
-            SNAPSHOT_BATCH_AT_CAP
-        } else if at_cap {
-            SNAPSHOT_BATCH
-        } else {
-            total
-        };
-        let (mut sent, mut bytes, mut errors) = (0u64, 0u64, 0u64);
-        let (mut deltas, mut compressed, mut prioritized) = (0u64, 0u64, 0u64);
-        while processed < total {
-            if processed > 0 && pass_start.elapsed().as_millis() >= budget {
-                break;
+        self.pass_number = self.pass_number.wrapping_add(1);
+
+        let state10 = live.iter().filter(|(_, s)| s.state10.is_some()).count();
+        let mut shared = None;
+        if state10 > 0 {
+            shared = match &self.backend {
+                Some(backend) => backend.snapshot_frame(),
+                None => Some(Arc::new(StateFrame::build(self.world.raw_state(
+                    now,
+                    server_ms,
+                    self.world_snapshot,
+                )))),
+            };
+            let build_us = pass_start.elapsed().as_micros() as u64;
+            self.counters.state10_builds += 1;
+            self.counters.state10_build_us += build_us;
+            let max = &mut self.counters.state10.build_us_max;
+            *max = (*max).max(build_us);
+            if shared.is_none() && self.state10_live {
+                tracing::warn!(
+                    sessions = state10,
+                    "backend gave no state frame; protocol 10 sessions get full snapshots"
+                );
             }
-            let end = (cursor + batch).min(total);
-            let len = (end - cursor).min(total - processed);
-            if len == 0 {
-                break;
-            }
-            let end = cursor + len;
-            let chunk_size = len.div_ceil(threads);
-            let sock = &self.socket;
-            let cfg = &self.cfg;
-            let frame_ref = &frame;
-            let backend = self.backend.as_deref();
-            let world_snapshot = self.world_snapshot;
-            let (chunk_sent, chunk_bytes, chunk_errors, chunk_deltas, chunk_compressed, chunk_prioritized) =
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(threads);
-                    for (index, slice) in self.slots[cursor..end].chunks_mut(chunk_size).enumerate() {
-                        handles.push(scope.spawn(move || {
-                            send_chunk(
-                                sock,
-                                cfg,
-                                frame_ref,
-                                backend,
-                                slice,
-                                cursor + index * chunk_size,
-                                now,
-                                server_ms,
-                                world_snapshot,
-                            )
-                        }));
-                    }
-                    let mut sent = 0u64;
-                    let mut bytes = 0u64;
-                    let mut errors = 0u64;
-                    let mut deltas = 0u64;
-                    let mut compressed = 0u64;
-                    let mut prioritized = 0u64;
-                    for handle in handles {
-                        let (
-                            chunk_sent,
-                            chunk_bytes,
-                            chunk_errors,
-                            chunk_deltas,
-                            chunk_compressed,
-                            chunk_prioritized,
-                        ) = handle.join().expect("sender panicked");
-                        sent += chunk_sent;
-                        bytes += chunk_bytes;
-                        errors += chunk_errors;
-                        deltas += chunk_deltas;
-                        compressed += chunk_compressed;
-                        prioritized += chunk_prioritized;
-                    }
-                    (sent, bytes, errors, deltas, compressed, prioritized)
-                });
-            sent += chunk_sent;
-            bytes += chunk_bytes;
-            errors += chunk_errors;
-            deltas += chunk_deltas;
-            compressed += chunk_compressed;
-            prioritized += chunk_prioritized;
-            processed += len;
-            cursor = if end == total { 0 } else { end };
         }
-        self.snapshot_cursor = if processed >= total { 0 } else { cursor };
-        self.counters.priority_snapshots += prioritized;
-        self.counters.packets_out += sent;
-        self.counters.bytes_out += bytes;
-        self.counters.snapshots_sent += sent;
-        self.counters.send_errors += errors;
-        self.counters.delta_snapshots += deltas;
-        self.counters.compressed_snapshots += compressed;
-        self.counters.snapshot_passes += 1;
-        if processed < total {
-            self.counters.snapshot_partial_passes += 1;
+        self.state10_live = shared.is_some();
+
+        // The built-in world's own frame is only for sessions that still use it.
+        let legacy_world = self.backend.is_none() && (state10 < live.len() || shared.is_none());
+        let frame = if legacy_world {
+            self.world.rebuild_grid();
+            self.world.frame(now)
+        } else {
+            crate::world::Frame::default()
+        };
+        let pass = Pass {
+            sock: &self.socket,
+            cfg: &self.cfg,
+            frame: &frame,
+            shared: shared.as_ref(),
+            number: self.pass_number,
+            backend: self.backend.as_deref(),
+            now,
+            server_ms,
+            world_snapshot: self.world_snapshot,
+        };
+        let mut total = PassStats::default();
+        if threads == 1 {
+            let mut worker = Worker::default();
+            send_chunk(&pass, &mut live, &mut worker);
+            total = worker.stats;
+        } else {
+            // Workers take the next few sessions when they are done with the
+            // last ones. With one fixed share each, the pass took as long as
+            // the worker that the system gave the least time.
+            let shares = Mutex::new(live.chunks_mut(SESSIONS_PER_SHARE));
+            let work = || {
+                let mut worker = Worker::default();
+                loop {
+                    // Not `while let`: that would hold the lock while sending.
+                    let share = shares.lock().expect("a sender panicked").next();
+                    let Some(share) = share else {
+                        return worker.stats;
+                    };
+                    send_chunk(&pass, share, &mut worker);
+                }
+            };
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..threads).map(|_| scope.spawn(&work)).collect();
+                total = work();
+                for handle in handles {
+                    total.add(&handle.join().expect("sender panicked"));
+                }
+            });
         }
-        let elapsed = pass_start.elapsed().as_millis() as u64;
-        self.snapshot_pass_last_ms = elapsed;
-        self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(elapsed);
+        self.counters.priority_snapshots += total.prioritized;
+        self.counters.packets_out += total.sent;
+        self.counters.bytes_out += total.bytes;
+        self.counters.snapshots_sent += total.sent;
+        self.counters.send_errors += total.errors;
+        self.counters.delta_snapshots += total.deltas;
+        self.counters.compressed_snapshots += total.compressed;
+        self.counters.state10.add(&total.state10);
+        let elapsed = pass_start.elapsed();
+        self.pass_times.record(elapsed);
+        self.snapshot_pass_last_ms = elapsed.as_millis() as u64;
+        self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(self.snapshot_pass_last_ms);
     }
 
     fn send_reliable(&mut self, now: u64) {
@@ -2389,62 +2791,74 @@ impl Server {
         let mut stale_slots = Vec::new();
         let mut stale_players = Vec::new();
         for slot in 0..self.slots.len() {
-            let (idle, overflowed, queue_overflowed, stall_overflowed, quiet_ms) = self.slots[slot]
-                .as_ref()
-                .map(|s| {
-                    (
-                        now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS,
-                        s.rel_tx.overflowed(),
-                        s.rel_tx.queue_overflowed(),
-                        s.rel_tx.stall_overflowed(),
-                        now.saturating_sub(s.last_seen_ms),
-                    )
-                })
-                .unwrap_or((false, false, false, false, u64::MAX));
-            // A join wave delays the server's own packet loop, so a Welcome
-            // can stay unacknowledged past the stall limit while the client
-            // is alive and sending. Keep a live session; only an essential
-            // queue overflow, an idle session or a silent stalled one closes.
-            let stalled_but_live = stall_overflowed && !queue_overflowed && quiet_ms <= 5_000;
-            let close = idle || (overflowed && !stalled_but_live);
-            if overflowed && !idle && !stalled_but_live {
-                // The essential backlog overflowed or a reliable frame stayed
-                // unacknowledged for the stall limit: the ordered channel can
-                // no longer keep its promise. Close instead of stalling.
+            let overflow = self.slots[slot].as_ref().and_then(|s| {
+                // A join wave delays the server's own packet loop, so a Welcome
+                // can stay unacknowledged past the stall limit while the client
+                // is alive and sending. Keep a live session; only an essential
+                // queue overflow, an idle session or a silent stalled one closes.
+                let quiet_ms = now.saturating_sub(s.last_seen_ms);
+                let queue = s.rel_tx.queue_overflowed();
+                let stall = s.rel_tx.stall_overflowed();
+                let live = stall && !queue && quiet_ms <= 5_000;
+                (s.rel_tx.overflowed() && !live && quiet_ms <= SESSION_IDLE_MS)
+                    .then_some((queue, stall))
+            });
+            if let Some((queue, stall)) = overflow {
+                // The ordered channel can no longer keep its promise. Close
+                // instead of stalling.
                 self.counters.reliable_overflow_closed += 1;
-                if queue_overflowed {
-                    self.counters.reliable_queue_overflow_closed += 1;
+                self.counters.reliable_queue_overflow_closed += queue as u64;
+                self.counters.reliable_stall_closed += stall as u64;
+            }
+            let Some(reason) = self.slots[slot].as_ref().and_then(|s| {
+                if s.leaving {
+                    Some("left")
+                } else if now.saturating_sub(s.last_seen_ms) > SESSION_IDLE_MS {
+                    Some("silent")
+                } else if let Some((queue, _)) = overflow {
+                    Some(if queue {
+                        "too many unconfirmed messages"
+                    } else {
+                        "not confirming messages"
+                    })
+                } else {
+                    None
                 }
-                if stall_overflowed {
-                    self.counters.reliable_stall_closed += 1;
-                }
-                tracing::warn!(
-                    slot,
-                    queue_overflow = queue_overflowed,
-                    stall = stall_overflowed,
-                    "reliable channel overflowed: closing the session"
+            }) else {
+                continue;
+            };
+            let Some(session) = self.slots[slot].take() else {
+                continue;
+            };
+            if let Some(link) = self.shard.as_mut() {
+                link.on_session_closed(
+                    session.player_id,
+                    session.slot,
+                    self.unix_start_ms + now,
                 );
             }
-            if close {
-                if let Some(session) = self.slots[slot].take() {
-                    if let Some(link) = self.shard.as_mut() {
-                        link.on_session_closed(
-                            session.player_id,
-                            session.slot,
-                            self.unix_start_ms + now,
-                        );
-                    }
-                    self.counters.retired_reliable.add(&session.rel_tx.stats);
-                    if let Some(interest) = &session.interest {
-                        self.counters.retired_interest.add(&interest.stats);
-                    }
-                    stale_slots.push(session.slot);
-                    if session.joined {
-                        stale_players.push(session.player_id);
-                    }
-                    self.push_free(session.slot);
-                }
+            self.counters.retired_reliable.add(&session.rel_tx.stats);
+            if let Some(interest) = &session.interest {
+                self.counters.retired_interest.add(&interest.stats);
             }
+            self.live_sessions = self.live_sessions.saturating_sub(1);
+            tracing::info!(
+                player = session.player_id,
+                joined = session.joined,
+                addr = %session.addr,
+                seconds = now.saturating_sub(session.created_ms) / 1000,
+                silent_ms = now.saturating_sub(session.last_seen_ms),
+                unconfirmed = session.rel_tx.pending(),
+                "session closed: {reason}"
+            );
+            stale_slots.push(session.slot);
+            if session.joined {
+                stale_players.push(session.player_id);
+            }
+            if self.player_slots.get(&session.player_id) == Some(&session.slot) {
+                self.player_slots.remove(&session.player_id);
+            }
+            self.push_free(session.slot);
         }
         if !stale_slots.is_empty() {
             if let Some(backend) = self.backend.clone() {
@@ -2523,33 +2937,58 @@ impl Server {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_chunk(
-    sock: &UdpSocket,
-    cfg: &ServerConfig,
-    frame: &crate::world::Frame,
-    backend: Option<&dyn GameBackend>,
-    sessions: &mut [Option<Session>],
-    base: usize,
+/// A worker thread costs more to start than this many sessions cost to serve.
+const MIN_SESSIONS_PER_WORKER: usize = 16;
+/// How many sessions a snapshot worker takes at a time.
+const SESSIONS_PER_SHARE: usize = 64;
+
+/// One snapshot worker's buffers, reused from session to session, and its sums.
+#[derive(Default)]
+struct Worker {
+    plain: Vec<u8>,
+    scratch: Scratch,
+    candidates: Vec<crate::interest::Candidate>,
+    stats: PassStats,
+}
+
+/// The bincode variant index of `ServerMessage::NpcSnapshot`.
+const NPC_SNAPSHOT_TAG: u32 = 8;
+
+/// Everything the snapshot workers of one pass share, read-only.
+struct Pass<'a> {
+    sock: &'a UdpSocket,
+    cfg: &'a ServerConfig,
+    frame: &'a crate::world::Frame,
+    /// The protocol 10 frame. `None` when no session needs it.
+    shared: Option<&'a Arc<StateFrame>>,
+    number: u32,
+    backend: Option<&'a dyn GameBackend>,
     now: u64,
     server_ms: u64,
     world_snapshot: proto8::WorldSnapshot,
-) -> (u64, u64, u64, u64, u64, u64) {
-    let mut plain = Vec::with_capacity(1024);
-    let mut sent = 0u64;
-    let mut bytes = 0u64;
-    let mut errors = 0u64;
-    let mut deltas = 0u64;
-    let mut compressed = 0u64;
-    let mut prioritized = 0u64;
-    let mut candidates: Vec<crate::interest::Candidate> = Vec::with_capacity(256);
-    for (offset, slot) in sessions.iter_mut().enumerate() {
-        let Some(session) = slot.as_mut() else {
-            continue;
-        };
-        if !session.confirmed || !session.joined {
-            continue;
-        }
+}
+
+fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Worker) {
+    let Pass {
+        sock,
+        cfg,
+        frame,
+        shared,
+        number,
+        backend,
+        now,
+        server_ms,
+        world_snapshot,
+    } = *pass;
+    let Worker {
+        plain,
+        scratch,
+        candidates,
+        stats,
+    } = worker;
+    for (slot, session) in sessions.iter_mut() {
+        let slot = *slot;
+        let session: &mut Session = session;
         // Do not send world state before the client has the Welcome. During a
         // join wave these writes are wasted and keep the receive loop from
         // reading the Acknowledgements that unblock the reliable channel.
@@ -2570,7 +3009,6 @@ fn send_chunk(
         if session.priority_enabled && quiet_ms > 2_000 {
             continue;
         }
-        let slot = (base + offset) as u32;
         let mut was_delta = false;
         let mut was_compressed = false;
         let result = match cfg.protocol {
@@ -2578,15 +3016,11 @@ fn send_chunk(
                 if !session.flow.try_snapshot(now) {
                     continue;
                 }
-                match build_priority(cfg, frame, session, slot, server_ms, &mut candidates) {
+                match build_priority(cfg, frame, session, slot, server_ms, candidates) {
                     Some(pframe) => {
-                        pframe.encode_into(&mut plain);
-                        let body = std::mem::take(&mut plain);
-                        let result = send_payload(session, sock, &body, now);
-                        plain = body;
-                        if result.is_ok() {
-                            prioritized += 1;
-                        }
+                        pframe.encode_into(plain);
+                        let result = send_payload(session, sock, plain, now);
+                        stats.prioritized += result.is_ok() as u64;
                         result
                     }
                     None => continue,
@@ -2602,10 +3036,10 @@ fn send_chunk(
                 // compression clients pay for a decoded snapshot value because
                 // they need the previous frame to diff against.
                 if !session.delta_enabled && !session.compress_enabled {
-                    if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, &mut plain) {
+                    if !frame.snapshot_into(slot, cfg.radius_m, cfg.max_entities, now, plain) {
                         continue;
                     }
-                    session.send_plain(sock, TYPE_DATA, &plain, now)
+                    session.send_plain(sock, TYPE_DATA, plain, now)
                 } else {
                     let Some(snapshot) =
                         frame.snapshot_view(slot, cfg.radius_m, cfg.max_entities, now)
@@ -2638,10 +3072,10 @@ fn send_chunk(
                         || session.snapshot_frames >= proto::KEYFRAME_INTERVAL;
                     let mut delta = false;
                     if keyframe {
-                        snapshot.encode_into(&mut plain);
+                        snapshot.encode_into(plain);
                         session.snapshot_frames = 0;
                     } else {
-                        proto::encode_delta(base.expect("checked above"), &snapshot, &mut plain);
+                        proto::encode_delta(base.expect("checked above"), &snapshot, plain);
                         session.snapshot_frames += 1;
                         delta = true;
                     }
@@ -2652,7 +3086,7 @@ fn send_chunk(
                     session.force_keyframe = false;
                     was_delta = delta;
                     if session.compress_enabled {
-                        let packed = proto::compress(&plain);
+                        let packed = proto::compress(plain);
                         if !packed.is_empty() && packed.len() + 1 < plain.len() {
                             let mut framed = Vec::with_capacity(packed.len() + 1);
                             framed.push(if delta {
@@ -2665,12 +3099,55 @@ fn send_chunk(
                             was_compressed = result.is_ok();
                             result
                         } else {
-                            session.send_plain(sock, TYPE_DATA, &plain, now)
+                            session.send_plain(sock, TYPE_DATA, plain, now)
                         }
                     } else {
-                        session.send_plain(sock, TYPE_DATA, &plain, now)
+                        session.send_plain(sock, TYPE_DATA, plain, now)
                     }
                 }
+            }
+            // Protocol 10: no backend call and no lock in here.
+            Protocol::Game if shared.is_some() && session.state10.is_some() => {
+                let (Some(shared), Some(mut encoder)) = (shared, session.state10.take()) else {
+                    continue;
+                };
+                if !session.flow.try_snapshot(now) {
+                    session.state10 = Some(encoder);
+                    continue;
+                }
+                let before = encoder.stats;
+                let encoded = encoder.encode(
+                    shared,
+                    number,
+                    session.player_id,
+                    &cfg.state_limits,
+                    now,
+                    session.flow.rtt_ms() as u64,
+                    scratch,
+                    plain,
+                );
+                let after = encoder.stats;
+                session.state10 = Some(encoder);
+                // Joined but not in the world yet, or just left it.
+                let Some(encoded) = encoded else {
+                    continue;
+                };
+                let one = &mut stats.state10;
+                one.key_resends += after.key_resends - before.key_resends;
+                one.shrunk += after.shrunk - before.shrunk;
+                one.header_bytes += encoded.bytes.header as u64;
+                one.player_bytes += encoded.bytes.players as u64;
+                one.vehicle_bytes += encoded.bytes.vehicles as u64;
+                one.npc_bytes += encoded.bytes.npcs as u64;
+                if encoded.keyframe {
+                    one.keyframes += 1;
+                    one.key_bytes += plain.len() as u64;
+                } else {
+                    one.deltas += 1;
+                    one.delta_bytes += plain.len() as u64;
+                }
+                was_delta = !encoded.keyframe;
+                send_payload(session, sock, plain, now)
             }
             Protocol::Game if backend.is_some() => {
                 if !session.flow.try_snapshot(now) {
@@ -2683,10 +3160,7 @@ fn send_chunk(
                 plain.clear();
                 plain.push(proto::KIND_SNAPSHOT8);
                 plain.extend_from_slice(&body);
-                let framed = std::mem::take(&mut plain);
-                let result = send_payload(session, sock, &framed, now);
-                plain = framed;
-                result
+                send_payload(session, sock, plain, now)
             }
             Protocol::Game => {
                 if !session.flow.try_snapshot(now) {
@@ -2714,28 +3188,23 @@ fn send_chunk(
                 plain.clear();
                 plain.push(proto::KIND_SNAPSHOT8);
                 plain.extend_from_slice(&body);
-                let body = std::mem::take(&mut plain);
-                let result = send_payload(session, sock, &body, now);
-                plain = body;
-                result
+                send_payload(session, sock, plain, now)
             }
         };
         match result {
             Ok(n) => {
                 session.snapshots_sent += 1;
-                sent += 1;
-                bytes += n as u64;
-                if was_delta {
-                    deltas += 1;
-                }
-                if was_compressed {
-                    compressed += 1;
-                }
+                stats.sent += 1;
+                stats.bytes += n as u64;
+                stats.deltas += was_delta as u64;
+                stats.compressed += was_compressed as u64;
             }
-            Err(_) => errors += 1,
+            Err(error) => {
+                stats.errors += 1;
+                tracing::debug!(player = session.player_id, %error, "snapshot send failed");
+            }
         }
     }
-    (sent, bytes, errors, deltas, compressed, prioritized)
 }
 
 /// Plan and build one prioritized snapshot for a session. Runs on the sender
@@ -2867,19 +3336,57 @@ fn pnet_core_protocol_version() -> u16 {
 
 /// Publish this server to the master registry. Failures are logged, never
 /// fatal: a master outage must not stop the game server.
-fn spawn_heartbeat(heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_players: u32) {
+fn spawn_heartbeat(mut heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_players: u32) {
     thread::spawn(move || {
         let interval = Duration::from_secs(heartbeat.interval_secs.max(10));
+        let auto_address = heartbeat.address.is_none();
+        let mut next_detect = Instant::now();
+        let mut last_detect_failed = false;
         let mut last_ok: Option<bool> = None;
         loop {
+            if auto_address && Instant::now() >= next_detect {
+                match detect_public_ip() {
+                    Ok(ip) => {
+                        let address = SocketAddr::new(ip, heartbeat.port).to_string();
+                        if heartbeat.address.as_deref() != Some(address.as_str()) {
+                            if heartbeat.address.is_some() {
+                                eprintln!("pnet heartbeat public address changed to {address}");
+                            } else {
+                                eprintln!("pnet heartbeat detected public address {address}");
+                            }
+                            heartbeat.address = Some(address);
+                            last_ok = None;
+                        }
+                        last_detect_failed = false;
+                        next_detect = Instant::now() + Duration::from_secs(300);
+                    }
+                    Err(error) => {
+                        if heartbeat.address.is_none() {
+                            if last_ok != Some(false) {
+                                eprintln!("pnet heartbeat public IP detection failed: {error:#}");
+                            }
+                            last_ok = Some(false);
+                            next_detect = Instant::now() + interval;
+                            thread::sleep(interval);
+                            continue;
+                        }
+                        if !last_detect_failed {
+                            eprintln!(
+                                "pnet heartbeat public IP refresh failed, keeping {}: {error:#}",
+                                heartbeat.address.as_deref().unwrap_or("")
+                            );
+                        }
+                        last_detect_failed = true;
+                        next_detect = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+            }
             let count = players.load(Ordering::Relaxed);
             let result = heartbeat_once(&heartbeat, count, max_players);
+            let address = heartbeat.address.as_deref().unwrap_or("");
             match (&result, last_ok) {
                 (Ok(()), Some(true)) => {}
-                (Ok(()), _) => eprintln!(
-                    "pnet heartbeat accepted for {} ({count} players)",
-                    heartbeat.address
-                ),
+                (Ok(()), _) => eprintln!("pnet heartbeat accepted for {address} ({count} players)"),
                 (Err(_error), Some(false)) => {}
                 (Err(error), _) => eprintln!("pnet heartbeat failed: {error:#}"),
             }
@@ -2889,27 +3396,43 @@ fn spawn_heartbeat(heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_play
     });
 }
 
+fn detect_public_ip() -> Result<IpAddr> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(6))
+        .build();
+    let response = agent
+        .get("https://api.ipify.org")
+        .call()
+        .context("public IP lookup failed")?;
+    parse_public_ip_response(&response.into_string().context("read public IP response")?)
+}
+
+fn parse_public_ip_response(body: &str) -> Result<IpAddr> {
+    let ip: IpAddr = body
+        .trim()
+        .parse()
+        .context("public IP service returned an invalid address")?;
+    if !crate::is_public_ip(ip) {
+        bail!("public IP service returned a non-public address");
+    }
+    Ok(ip)
+}
+
 fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -> Result<()> {
     let url = heartbeat.master_url.trim().trim_end_matches('/');
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("master URL must start with http:// (got {url})"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        bail!("master URL has no host");
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("master URL must start with http:// or https:// (got {url})");
     }
-    let endpoint = format!("{path}/v1/servers/heartbeat");
-    let address = if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
+    let address = heartbeat
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .context("registry public address is not known yet")?;
     let body = serde_json::json!({
         "name": heartbeat.name,
-        "address": heartbeat.address,
+        "address": address,
         "region": heartbeat.region,
         "version": heartbeat.version,
         "players": players,
@@ -2918,46 +3441,53 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
         "pnetPublicKey": heartbeat.public_key,
     })
     .to_string();
-    let official = heartbeat
+    let endpoint = format!("{url}/v1/servers/heartbeat");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_write(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        // Do not follow a redirect that could move a heartbeat to cleartext.
+        .redirects(0)
+        .build();
+    let mut request = agent
+        .post(&endpoint)
+        .set("Content-Type", "application/json");
+    let token = heartbeat.token.trim();
+    if !token.is_empty() {
+        if token.contains(['\r', '\n']) {
+            bail!("registry token must not contain line breaks");
+        }
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    if let Some(official) = heartbeat
         .official_token
         .as_deref()
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .map(|token| {
-            if token.contains(['\r', '\n']) {
-                bail!("official registry token must not contain line breaks");
-            }
-            Ok(format!("X-Praetor-Official-Token: {token}\r\n"))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let mut stream = TcpStream::connect_timeout(
-        &address.parse().context("bad master address")?,
-        Duration::from_secs(5),
-    )?;
-    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let request = format!(
-        "POST {endpoint} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n{official}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
-        token = heartbeat.token,
-        length = body.len(),
-    );
-    stream.write_all(request.as_bytes())?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    let status = response.lines().next().unwrap_or("");
-    if !status.contains(" 200 ") {
-        let detail = response.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-        bail!(
-            "master returned {status}{}",
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        );
+    {
+        if official.contains(['\r', '\n']) {
+            bail!("official registry token must not contain line breaks");
+        }
+        request = request.set("X-Praetor-Official-Token", official);
     }
-    Ok(())
+    match request.send_string(&body) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(status, response)) => {
+            let detail = response.into_string().unwrap_or_default();
+            let detail = detail.trim();
+            bail!(
+                "master returned HTTP {status}{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            )
+        }
+        Err(ureq::Error::Transport(error)) => Err(anyhow::anyhow!(
+            "master request failed over {endpoint}: {error}"
+        )),
+    }
 }
 
 fn random_secret() -> [u8; 32] {
@@ -3066,6 +3596,100 @@ mod tests {
         let cfg = ServerConfig::default();
         assert!(cfg.max_sessions <= SLOT_COUNT);
         assert!(cfg.max_entities <= proto::MAX_ENTITIES);
+    }
+
+    #[test]
+    fn loop_shares_cover_one_interval_and_add_up() {
+        let ms = Duration::from_millis;
+        let before = LoopTime {
+            packets: ms(100),
+            idle: ms(900),
+            ..Default::default()
+        };
+        let now = LoopTime {
+            packets: ms(350),
+            tick: ms(50),
+            snapshots: ms(600),
+            other: ms(50),
+            idle: ms(950),
+        };
+        let shares = now.since(&before).percent();
+        assert_eq!((shares.packets, shares.tick, shares.snapshots), (25.0, 5.0, 60.0));
+        assert_eq!((shares.other, shares.idle), (5.0, 5.0));
+        assert_eq!(LoopTime::default().percent(), LoopPercent::default());
+    }
+
+    #[test]
+    fn public_ip_detection_rejects_non_public_values() {
+        assert_eq!(
+            parse_public_ip_response("203.0.113.7\n").unwrap(),
+            "203.0.113.7".parse::<IpAddr>().unwrap()
+        );
+        assert!(parse_public_ip_response("127.0.0.1").is_err());
+        assert!(parse_public_ip_response("0.0.0.0").is_err());
+        assert!(parse_public_ip_response("10.0.0.5").is_err());
+        assert!(parse_public_ip_response("192.168.1.5").is_err());
+        assert!(parse_public_ip_response("::1").is_err());
+        assert!(parse_public_ip_response("fe80::1").is_err());
+        assert!(parse_public_ip_response("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn heartbeat_posts_without_an_empty_authorization_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..head_end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length: ")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        let heartbeat = HeartbeatConfig {
+            master_url: format!("http://{address}/leonidamp"),
+            token: String::new(),
+            address: Some("203.0.113.7:49251".into()),
+            port: 49251,
+            name: "Community".into(),
+            region: "Community".into(),
+            interval_secs: 30,
+            official_token: None,
+            version: "0.8.5".into(),
+            transport: "pnet".into(),
+            public_key: "key".into(),
+        };
+        heartbeat_once(&heartbeat, 0, 2048).unwrap();
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /leonidamp/v1/servers/heartbeat HTTP/1.1"));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        assert!(request.contains("\"address\":\"203.0.113.7:49251\""));
     }
 
     #[test]
